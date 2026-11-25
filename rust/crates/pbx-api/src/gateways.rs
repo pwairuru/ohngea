@@ -198,6 +198,7 @@ fn propagate_gateway(profile: &str, kill: Option<&str>) {
     crate::fs_xml::propagate_esl(&refs);
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_gateway(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<GatewayCreate>,
@@ -216,6 +217,7 @@ async fn create_gateway(
             match s.parse::<uuid::Uuid>() {
                 Ok(id) => Some(id),
                 Err(_) => {
+                    tracing::warn!("gateway create rejected: domain_id must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_id must be a UUID or empty"})),
@@ -229,6 +231,7 @@ async fn create_gateway(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -294,6 +297,7 @@ async fn create_gateway(
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(&txn).await {
+        tracing::error!(error = %e, "gateway insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -455,6 +459,7 @@ async fn find_gateway_row(
 
 /// PATCH /api/v1/gateways/{id} — parity with Python `patch_gateway`: any
 /// table column except keys may be set; `register` maps to `gateway_register`.
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_gateway(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -467,6 +472,7 @@ async fn patch_gateway(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -477,6 +483,7 @@ async fn patch_gateway(
     let domain_id = crate::routing_db::domain(&claims);
     let see_global = crate::tenant::sees_domain_nulls(&claims, "gateway_domain");
     let Some(row) = find_gateway_row(&txn, domain_id, id, see_global).await else {
+        tracing::warn!("gateway not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Gateway not found"})),
@@ -535,6 +542,7 @@ async fn patch_gateway(
             match raw.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!("gateway update rejected: domain_id must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_id must be a UUID or empty"})),
@@ -624,6 +632,7 @@ async fn patch_gateway(
     let updated = match am.update(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "gateway update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -641,6 +650,7 @@ async fn patch_gateway(
 }
 
 /// DELETE /api/v1/gateways/{id} → 204 (parity with Python `delete_gateway`).
+#[tracing::instrument(fields(id = %id))]
 async fn delete_gateway(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -652,6 +662,7 @@ async fn delete_gateway(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -662,6 +673,7 @@ async fn delete_gateway(
     let domain_id = crate::routing_db::domain(&claims);
     let see_global = crate::tenant::sees_domain_nulls(&claims, "gateway_domain");
     let Some(row) = find_gateway_row(&txn, domain_id, id, see_global).await else {
+        tracing::warn!("gateway not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Gateway not found"})),
@@ -673,6 +685,7 @@ async fn delete_gateway(
     let am: pbx_db::entities::gateways::ActiveModel = row.into();
     use sea_orm::ActiveModelTrait;
     if let Err(e) = am.delete(&txn).await {
+        tracing::error!(error = %e, "gateway delete failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("delete failed: {e}")})),

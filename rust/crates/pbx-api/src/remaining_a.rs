@@ -86,6 +86,9 @@ pub(crate) fn i(v: &Value, keys: &[&str], dflt: i32) -> i32 {
 }
 
 pub(crate) fn unprocessable(msg: &str) -> (StatusCode, Json<Value>) {
+    // Single choke point for all 422 validation rejects (callers pass only
+    // static field-requirement strings or public config-validation errors).
+    tracing::warn!(detail = msg, "request rejected: unprocessable");
     (
         StatusCode::UNPROCESSABLE_ENTITY,
         Json(serde_json::json!({"detail": msg})),
@@ -123,6 +126,7 @@ fn ser_call_block(r: &call_block::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_call_block(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -179,11 +183,14 @@ async fn create_call_block(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_call_block(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call block insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -250,6 +257,7 @@ async fn get_call_block(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_call_block(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -266,6 +274,7 @@ async fn patch_call_block(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("call block not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -276,6 +285,7 @@ async fn patch_call_block(
         && (r.domain_id.is_some()
             || !crate::tenant::sees_domain_nulls(&claims, "call_block_domain"))
     {
+        tracing::warn!("call block not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -303,6 +313,9 @@ async fn patch_call_block(
             match raw.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!(
+                        "call block update rejected: domain_uuid must be a UUID or empty"
+                    );
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID or empty"})),
@@ -334,14 +347,18 @@ async fn patch_call_block(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_call_block(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call block update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_call_block(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -365,11 +382,14 @@ async fn delete_call_block(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("call block not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -418,6 +438,7 @@ fn ser_broadcast(r: &call_broadcasts::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_broadcast(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -458,11 +479,14 @@ async fn create_broadcast(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_broadcast(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "broadcast insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -516,6 +540,7 @@ async fn get_broadcast(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_broadcast(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -532,6 +557,7 @@ async fn patch_broadcast(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -539,6 +565,7 @@ async fn patch_broadcast(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -605,14 +632,18 @@ async fn patch_broadcast(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_broadcast(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "broadcast update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_broadcast(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -632,17 +663,21 @@ async fn delete_broadcast(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("broadcast not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
 /// POST `/{id}/send` — start a broadcast campaign (parity:
 /// `app/call_broadcast/router.py::send_ep`). Enables the row, then originates
 /// to each listed number via ESL `bgapi` (best effort, mock-fallback offline).
+#[tracing::instrument(fields(id = %id))]
 async fn send_broadcast(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -658,6 +693,7 @@ async fn send_broadcast(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call broadcast not found"})),
@@ -665,6 +701,7 @@ async fn send_broadcast(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call broadcast not found"})),
@@ -690,6 +727,7 @@ async fn send_broadcast(
     am.broadcast_enabled = Set(true);
     am.updated_at = Set(crate::routing_db::now());
     let Ok(r) = am.update(db).await else {
+        tracing::error!("broadcast update failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "update failed"})),
@@ -734,6 +772,7 @@ async fn send_broadcast(
 /// POST `/{id}/stop` — stop a broadcast campaign (parity:
 /// `app/call_broadcast/router.py::stop_ep`). Disables the row so no further
 /// legs originate.
+#[tracing::instrument(fields(id = %id))]
 async fn stop_broadcast(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -748,6 +787,7 @@ async fn stop_broadcast(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("stop broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call broadcast not found"})),
@@ -755,6 +795,7 @@ async fn stop_broadcast(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("stop broadcast not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call broadcast not found"})),
@@ -774,11 +815,14 @@ async fn stop_broadcast(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "broadcast stop failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -858,6 +902,7 @@ fn compose_bridge_destination(payload: &Value) -> Option<String> {
     }
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_bridge(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -883,11 +928,14 @@ async fn create_bridge(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_bridge(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "bridge insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -939,6 +987,7 @@ async fn get_bridge(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_bridge(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -955,6 +1004,7 @@ async fn patch_bridge(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("bridge not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -962,6 +1012,7 @@ async fn patch_bridge(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("bridge not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -988,14 +1039,18 @@ async fn patch_bridge(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_bridge(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "bridge update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_bridge(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1015,11 +1070,14 @@ async fn delete_bridge(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("bridge not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1153,6 +1211,7 @@ fn ser_destination(r: &destinations::Model) -> Value {
     Value::Object(o)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_destination(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -1248,11 +1307,14 @@ async fn create_destination(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_destination(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "destination insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1311,6 +1373,7 @@ async fn get_destination(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_destination(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1327,6 +1390,7 @@ async fn patch_destination(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("destination not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1334,6 +1398,7 @@ async fn patch_destination(
             .into_response();
     };
     if r.domain_id != Some(domain) && r.domain_id.is_some() {
+        tracing::warn!("destination not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1354,6 +1419,7 @@ async fn patch_destination(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!("destination update rejected: domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID"})),
@@ -1458,14 +1524,18 @@ async fn patch_destination(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_destination(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "destination update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_destination(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1485,11 +1555,14 @@ async fn delete_destination(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("destination not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1578,6 +1651,7 @@ async fn insert_dests(
     }
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_follow_me(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -1609,6 +1683,7 @@ async fn create_follow_me(
     let r = match am.insert(db).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "follow me insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -1686,6 +1761,7 @@ async fn get_follow_me(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_follow_me(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1702,6 +1778,7 @@ async fn patch_follow_me(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("follow me not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1709,6 +1786,7 @@ async fn patch_follow_me(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("follow me not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1733,6 +1811,7 @@ async fn patch_follow_me(
     let r = match am.update(db).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "follow me update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -1767,6 +1846,7 @@ async fn patch_follow_me(
     (StatusCode::OK, Json(ser_follow_me(&r, dests))).into_response()
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_follow_me(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1786,11 +1866,14 @@ async fn delete_follow_me(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("follow me not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1836,6 +1919,7 @@ fn opt_uuid(v: &Value, keys: &[&str]) -> Option<String> {
     raw.parse::<uuid::Uuid>().ok().map(|_| raw)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_call_forward(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -1880,11 +1964,14 @@ async fn create_call_forward(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_call_forward(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call forward insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1938,6 +2025,7 @@ async fn get_call_forward(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_call_forward(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1954,6 +2042,7 @@ async fn patch_call_forward(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("call forward not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1961,6 +2050,7 @@ async fn patch_call_forward(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("call forward not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1980,14 +2070,18 @@ async fn patch_call_forward(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_call_forward(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call forward update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_call_forward(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -2007,11 +2101,14 @@ async fn delete_call_forward(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("call forward not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -2066,6 +2163,7 @@ fn ser_time_condition(r: &time_conditions::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_time_condition(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -2165,6 +2263,7 @@ async fn create_time_condition(
             .await
             .unwrap_or(None),
         Err(e) => {
+            tracing::error!(error = %e, "time condition insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -2173,6 +2272,7 @@ async fn create_time_condition(
         }
     };
     let Some(r) = row else {
+        tracing::error!("time condition insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -2315,6 +2415,7 @@ async fn get_time_condition(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_time_condition(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -2331,6 +2432,7 @@ async fn patch_time_condition(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("time condition not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -2338,6 +2440,7 @@ async fn patch_time_condition(
             .into_response();
     };
     if r.domain_id != Some(domain) && r.domain_id.is_some() {
+        tracing::warn!("time condition not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -2370,6 +2473,9 @@ async fn patch_time_condition(
             match raw.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!(
+                        "time condition update rejected: domain_uuid must be a UUID or empty"
+                    );
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID or empty"})),
@@ -2480,14 +2586,18 @@ async fn patch_time_condition(
                 None => (StatusCode::OK, Json(ser_time_condition(&r))).into_response(),
             }
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "time condition update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_time_condition(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -2515,11 +2625,14 @@ async fn delete_time_condition(
             crate::fs_xml::invalidate_cache();
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("time condition not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 

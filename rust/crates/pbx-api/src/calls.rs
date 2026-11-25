@@ -38,11 +38,13 @@ async fn tenant_domain_name(claims: &pbx_core::auth::Claims) -> String {
     crate::ring_groups::resolve_domain_name(db, domain, &fallback).await
 }
 
+#[tracing::instrument(skip(payload))]
 async fn originate(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<OriginateReq>,
 ) -> impl IntoResponse {
     if payload.from.trim().is_empty() || payload.to.trim().is_empty() {
+        tracing::warn!("call originate rejected: from/to required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "from/to required"})),
@@ -90,6 +92,7 @@ async fn channels() -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": total}))
 }
 
+#[tracing::instrument(fields(call_id = %call_id))]
 async fn kill(axum::extract::Path(call_id): axum::extract::Path<String>) -> impl IntoResponse {
     if client().kill(&call_id) {
         StatusCode::NO_CONTENT.into_response()

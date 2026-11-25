@@ -45,6 +45,7 @@ async fn list_cru(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_cru(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "conference_room_add") {
         return (s, j).into_response();
@@ -75,11 +76,14 @@ async fn create_cru(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> im
             Json(serde_json::json!({"conference_room_user_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "cru insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -102,6 +106,7 @@ async fn list_eu(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_eu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "extension_add") {
         return (s, j).into_response();
@@ -129,11 +134,14 @@ async fn create_eu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> imp
             Json(serde_json::json!({"extension_user_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "eu insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -156,6 +164,7 @@ async fn list_rgu(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_rgu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "ring_group_add") {
         return (s, j).into_response();
@@ -183,11 +192,14 @@ async fn create_rgu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> im
             Json(serde_json::json!({"ring_group_user_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "rgu insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -210,6 +222,7 @@ async fn list_vd(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_vd(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "voicemail_add") {
         return (s, j).into_response();
@@ -236,11 +249,14 @@ async fn create_vd(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> imp
             Json(serde_json::json!({"voicemail_destination_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "vd insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -258,6 +274,7 @@ async fn list_dv(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_dv(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "device_add") {
         return (s, j).into_response();
@@ -272,6 +289,7 @@ async fn create_dv(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> imp
         .trim()
         .to_owned();
     if name.is_empty() {
+        tracing::warn!("dv create rejected: name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "name required"})),
@@ -295,11 +313,14 @@ async fn create_dv(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> imp
             Json(serde_json::json!({"device_vendor_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "dv insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -328,6 +349,7 @@ async fn list_mod(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_mod(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "module_add") {
         return (s, j).into_response();
@@ -339,6 +361,7 @@ async fn create_mod(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> im
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("mod create rejected: module_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "module_name required"})),
@@ -392,11 +415,14 @@ async fn create_mod(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> im
             )
                 .into_response(),
         },
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "mod insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -422,6 +448,7 @@ async fn get_mod(
     }
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn patch_mod(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -436,6 +463,7 @@ async fn patch_mod(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("mod not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -481,14 +509,18 @@ async fn patch_mod(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_module(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "mod update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_mod(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -502,6 +534,7 @@ async fn delete_mod(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("mod not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -511,11 +544,14 @@ async fn delete_mod(
     let am: modules::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "mod delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

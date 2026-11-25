@@ -299,6 +299,7 @@ fn propagate_dialplan() {
     let _ = esl.try_api("reloadxml");
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_dialplan(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<DialplanCreate>,
@@ -317,6 +318,7 @@ async fn create_dialplan(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => Some(id),
                 Err(_) => {
+                    tracing::warn!("dialplan create rejected: domain_id must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_id must be a UUID or empty"})),
@@ -333,6 +335,7 @@ async fn create_dialplan(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -369,6 +372,7 @@ async fn create_dialplan(
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(&txn).await {
+        tracing::error!(error = %e, "dialplan insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -552,6 +556,7 @@ pub fn dialplans_router() -> Router {
         .layer(axum::middleware::from_fn(crate::require_tenant))
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_dialplan(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -568,6 +573,7 @@ async fn patch_dialplan(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -577,6 +583,7 @@ async fn patch_dialplan(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("dialplan not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -598,6 +605,7 @@ async fn patch_dialplan(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("dialplan not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -625,6 +633,7 @@ async fn patch_dialplan(
             match raw.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = sea_orm::Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!("dialplan update rejected: domain_uuid must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID or empty"})),
@@ -712,14 +721,18 @@ async fn patch_dialplan(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "dialplan update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_dialplan(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -739,6 +752,7 @@ async fn delete_dialplan(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -748,6 +762,7 @@ async fn delete_dialplan(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("dialplan not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -769,6 +784,7 @@ async fn delete_dialplan(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("dialplan not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -787,10 +803,13 @@ async fn delete_dialplan(
             propagate_dialplan();
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "dialplan delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }

@@ -127,6 +127,7 @@ async fn get_active_call(
     }
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn hangup_active_call(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
@@ -222,6 +223,7 @@ fn valid_conf_action(action: &str) -> bool {
     )
 }
 
+#[tracing::instrument(fields(member = %member, action = %action))]
 async fn conference_member_action(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((conf, member, action)): axum::extract::Path<(String, String, String)>,
@@ -263,6 +265,7 @@ async fn list_registrations() -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": total}))
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn unregister_registration(
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
@@ -299,6 +302,7 @@ async fn click_to_call_info() -> impl IntoResponse {
     }))
 }
 
+#[tracing::instrument(skip(payload))]
 async fn click_to_call_originate(Json(payload): Json<Value>) -> impl IntoResponse {
     let src = payload
         .get("extension")
@@ -316,12 +320,14 @@ async fn click_to_call_originate(Json(payload): Json<Value>) -> impl IntoRespons
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("click to call rejected: destination/number required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "destination/number required"})),
         );
     };
     if src.trim().is_empty() {
+        tracing::warn!("click to call rejected: extension/src required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "extension/src required"})),
@@ -334,6 +340,7 @@ async fn click_to_call_originate(Json(payload): Json<Value>) -> impl IntoRespons
     )
 }
 
+#[tracing::instrument(skip(payload))]
 async fn operator_originate(Json(payload): Json<Value>) -> impl IntoResponse {
     click_to_call_originate(Json(payload)).await
 }
@@ -349,11 +356,13 @@ async fn operator_calls() -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": total}))
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn op_hangup(axum::extract::Path(uid): axum::extract::Path<String>) -> impl IntoResponse {
     let _ = esl().api(&format!("uuid_kill {uid}"));
     Json(serde_json::json!({"result": "hangup queued (ESL offline)", "call_uuid": uid}))
 }
 
+#[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_eavesdrop(
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
@@ -365,6 +374,7 @@ async fn op_eavesdrop(
     )
 }
 
+#[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_coach(
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
@@ -376,6 +386,7 @@ async fn op_coach(
     )
 }
 
+#[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_record(
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
@@ -387,6 +398,7 @@ async fn op_record(
     )
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn provision_registration(
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
@@ -394,6 +406,7 @@ async fn provision_registration(
     Json(serde_json::json!({"uid": uid, "action": "provision", "success": true}))
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn reboot_registration(
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
@@ -549,6 +562,7 @@ async fn database_transactions(
     Json(serde_json::json!({"data": data, "total": total}))
 }
 
+#[tracing::instrument]
 async fn system_reload() -> impl IntoResponse {
     // Prod issues `reloadxml` over ESL 8021 (+ sofia rescan on conf regen);
     // here the shared EsClient falls back to the mock when FS is down.

@@ -99,6 +99,7 @@ async fn center_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_center(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -112,6 +113,7 @@ async fn create_center(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("center create rejected: conference_center_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "conference_center_name required"})),
@@ -160,11 +162,14 @@ async fn create_center(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "center insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -235,6 +240,7 @@ async fn get_center(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_center(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -247,6 +253,7 @@ async fn patch_center(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = center_or_404(db, domain, &id).await else {
+        tracing::warn!("center not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference center not found"})),
@@ -299,14 +306,18 @@ async fn patch_center(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_center(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "center update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_center(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -345,6 +356,7 @@ async fn delete_center(
         .exec(db)
         .await;
     let Some(r) = center_or_404(db, domain, &id).await else {
+        tracing::warn!("center not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference center not found"})),
@@ -354,11 +366,14 @@ async fn delete_center(
     let am: conference_centers::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "center delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -418,6 +433,7 @@ async fn list_rooms(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(cid = %cid))]
 async fn create_room(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(cid): axum::extract::Path<String>,
@@ -433,6 +449,7 @@ async fn create_room(
         .map(str::trim)
         .unwrap_or("");
     if name.is_empty() {
+        tracing::warn!("room create rejected: conference_room_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "conference_room_name required"})),
@@ -442,6 +459,7 @@ async fn create_room(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if center_or_404(db, domain, &cid).await.is_none() {
+        tracing::warn!("room not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference center not found"})),
@@ -525,11 +543,14 @@ async fn create_room(
             )
                 .into_response(),
         },
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "room insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -552,6 +573,7 @@ async fn get_room(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(rid = %rid))]
 async fn patch_room(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((cid, rid)): axum::extract::Path<(String, String)>,
@@ -564,6 +586,7 @@ async fn patch_room(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = room_or_404(db, domain, &cid, &rid).await else {
+        tracing::warn!("room not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference room not found"})),
@@ -617,14 +640,18 @@ async fn patch_room(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_room(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "room update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(rid = %rid))]
 async fn delete_room(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((cid, rid)): axum::extract::Path<(String, String)>,
@@ -635,6 +662,7 @@ async fn delete_room(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = room_or_404(db, domain, &cid, &rid).await else {
+        tracing::warn!("room not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference room not found"})),
@@ -644,11 +672,14 @@ async fn delete_room(
     let am: conference_rooms::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "room delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -708,6 +739,7 @@ async fn list_sessions(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(cid = %cid))]
 async fn create_session(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(cid): axum::extract::Path<String>,
@@ -719,6 +751,7 @@ async fn create_session(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if center_or_404(db, domain, &cid).await.is_none() {
+        tracing::warn!("session not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference center not found"})),
@@ -755,11 +788,14 @@ async fn create_session(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "session insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -782,6 +818,7 @@ async fn get_session(
     }
 }
 
+#[tracing::instrument(fields(sid = %sid))]
 async fn delete_session(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((cid, sid)): axum::extract::Path<(String, String)>,
@@ -797,6 +834,7 @@ async fn delete_session(
         .exec(db)
         .await;
     let Some(r) = session_or_404(db, domain, &cid, &sid).await else {
+        tracing::warn!("session not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference session not found"})),
@@ -806,11 +844,14 @@ async fn delete_session(
     let am: conference_sessions::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "session delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

@@ -108,6 +108,7 @@ struct DbBackupReq {
     _label: Option<String>,
 }
 
+#[tracing::instrument(skip(_req))]
 async fn create_db_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(_req): Json<serde_json::Value>,
@@ -118,6 +119,7 @@ async fn create_db_backup(
     let domain = crate::routing_db::domain(&claims);
     let dir = backup_dir();
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        tracing::error!(error = %e, "db backup insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("mkdir failed: {e}")})),
@@ -167,6 +169,7 @@ async fn create_db_backup(
         ok
     };
     if !wrote {
+        tracing::error!("db backup insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "backup write failed"})),
@@ -182,6 +185,7 @@ async fn create_db_backup(
         .into_response()
 }
 
+#[tracing::instrument]
 async fn create_config_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
@@ -191,6 +195,7 @@ async fn create_config_backup(
     let domain = crate::routing_db::domain(&claims);
     let dir = backup_dir();
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        tracing::error!(error = %e, "config backup insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("mkdir failed: {e}")})),
@@ -215,6 +220,7 @@ async fn create_config_backup(
     if !tar_ok {
         let manifest = format!("pbx config backup domain {domain} ts {ts}\n");
         if tokio::fs::write(&path, manifest).await.is_err() {
+            tracing::error!("config backup insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": "backup write failed"})),
@@ -234,6 +240,7 @@ struct RestoreReq {
     name: String,
 }
 
+#[tracing::instrument(skip(payload))]
 async fn restore_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<RestoreReq>,
@@ -250,6 +257,7 @@ async fn restore_backup(
             .into_response();
     };
     if !safe.contains(&domain.to_string()) {
+        tracing::warn!("backup not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -258,6 +266,7 @@ async fn restore_backup(
     }
     let path = backup_dir().join(&safe);
     if !path.exists() {
+        tracing::warn!("backup not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -306,6 +315,7 @@ async fn restore_backup(
         .into_response()
 }
 
+#[tracing::instrument(fields(name = %name))]
 async fn delete_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -322,6 +332,7 @@ async fn delete_backup(
             .into_response();
     };
     if !safe.contains(&domain.to_string()) {
+        tracing::warn!("backup not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),

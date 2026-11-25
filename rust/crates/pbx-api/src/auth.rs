@@ -727,11 +727,12 @@ async fn mfa_enroll_handler(
     let Json(body) = match payload {
         Ok(b) => b,
         Err(_) => {
+            tracing::warn!("mfa enroll operation rejected: invalid request");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "invalid request"})),
             )
-                .into_response()
+                .into_response();
         }
     };
     // Resolve target: explicit user_id, else the caller themself.
@@ -740,11 +741,12 @@ async fn mfa_enroll_handler(
         None => match claims.sub.parse::<uuid::Uuid>() {
             Ok(id) => id,
             Err(_) => {
+                tracing::warn!("mfa enroll operation rejected: user_id required for this token");
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({"detail": "user_id required for this token"})),
                 )
-                    .into_response()
+                    .into_response();
             }
         },
     };
@@ -812,11 +814,12 @@ async fn mfa_verify_handler(
     let Json(body) = match payload {
         Ok(b) => b,
         Err(_) => {
+            tracing::warn!("mfa verify operation rejected: invalid request");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "invalid request"})),
             )
-                .into_response()
+                .into_response();
         }
     };
     let claims = match pbx_core::auth::decode_test_token(&body.mfa_token) {
@@ -982,6 +985,9 @@ async fn reset_confirm_handler(
         Err(_) => return invalid(),
     };
     if body.new_password.len() < 8 {
+        tracing::warn!(
+            "reset confirm operation rejected: new_password must be at least 8 characters"
+        );
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "new_password must be at least 8 characters"})),

@@ -174,6 +174,7 @@ pub fn system_router() -> Router {
 /// Upgrade status (core:upgrade parity): the Rust port migrates on boot
 /// (`migrate_on_boot`), so there are no pending `upgrade/*.php` steps.
 /// Reports the running crate version as the schema baseline.
+#[tracing::instrument]
 async fn system_upgrade(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {

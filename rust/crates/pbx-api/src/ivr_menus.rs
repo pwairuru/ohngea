@@ -111,6 +111,7 @@ struct IvrOut {
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn create_ivr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<IvrCreate>,
@@ -133,6 +134,7 @@ async fn create_ivr(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => Some(id),
                 Err(_) => {
+                    tracing::warn!("ivr create rejected: domain_id must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_id must be a UUID or empty"})),
@@ -193,6 +195,7 @@ async fn create_ivr(
         updated_at: Set(now),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("ivr insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -234,6 +237,7 @@ async fn create_ivr(
             ivr_description,
         );
         if let Err(e) = crate::ring_groups::sync_app_dialplan(db, domain, dp_id, &spec).await {
+            tracing::error!(error = %e, "ivr insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": e})),
@@ -359,6 +363,7 @@ async fn ivr_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_ivr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -371,6 +376,7 @@ async fn patch_ivr(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = ivr_or_404(db, domain, &id).await else {
+        tracing::warn!("ivr not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "IVR menu not found"})),
@@ -398,6 +404,7 @@ async fn patch_ivr(
             match raw.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!("ivr update rejected: domain_uuid must be a UUID or empty");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID or empty"})),
@@ -490,6 +497,7 @@ async fn patch_ivr(
                 if let Err(e) =
                     crate::ring_groups::sync_app_dialplan(db, r.domain_id, dp_id, &spec).await
                 {
+                    tracing::error!(error = %e, "ivr update failed");
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(serde_json::json!({"detail": e})),
@@ -522,14 +530,18 @@ async fn patch_ivr(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ivr update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_ivr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -550,6 +562,7 @@ async fn delete_ivr(
         let _ = oam.delete(db).await;
     }
     let Some(r) = ivr_or_404(db, domain, &id).await else {
+        tracing::warn!("ivr not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "IVR menu not found"})),
@@ -568,11 +581,14 @@ async fn delete_ivr(
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ivr delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -693,6 +709,7 @@ async fn list_options(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -704,6 +721,7 @@ async fn create_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if ivr_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "IVR menu not found"})),
@@ -713,6 +731,7 @@ async fn create_option(
     let digits = payload.get("digits").and_then(|v| v.as_str()).unwrap_or("");
     let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if digits.trim().is_empty() || action.trim().is_empty() {
+        tracing::warn!("option create rejected: digits/action required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "digits/action required"})),
@@ -757,14 +776,18 @@ async fn create_option(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(payload), fields(oid = %oid))]
 async fn patch_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, oid)): axum::extract::Path<(String, String)>,
@@ -777,6 +800,7 @@ async fn patch_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = opt_or_404(db, domain, &id, &oid).await else {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Option not found"})),
@@ -812,14 +836,18 @@ async fn patch_option(
             propagate_ivr();
             (StatusCode::OK, Json(ser_opt(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(oid = %oid))]
 async fn delete_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, oid)): axum::extract::Path<(String, String)>,
@@ -830,6 +858,7 @@ async fn delete_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = opt_or_404(db, domain, &id, &oid).await else {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Option not found"})),
@@ -842,11 +871,14 @@ async fn delete_option(
             propagate_ivr();
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 async fn get_ivr(

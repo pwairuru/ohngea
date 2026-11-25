@@ -186,6 +186,7 @@ pub async fn smtp_send(
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn submit_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<EmailSubmit>,
@@ -218,6 +219,7 @@ async fn submit_email(
         ..Default::default()
     };
     if let Err(e) = am.insert(db).await {
+        tracing::error!(error = %e, "email insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -341,6 +343,7 @@ async fn email_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -353,6 +356,7 @@ async fn patch_email(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = email_or_404(db, domain, &id).await else {
+        tracing::warn!("email not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -408,14 +412,18 @@ async fn patch_email(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "email update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -426,6 +434,7 @@ async fn delete_email(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = email_or_404(db, domain, &id).await else {
+        tracing::warn!("email not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -435,14 +444,18 @@ async fn delete_email(
     let am: email_queue::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "email delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn retry_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -453,6 +466,7 @@ async fn retry_email(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = email_or_404(db, domain, &id).await else {
+        tracing::warn!("email not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -475,11 +489,14 @@ async fn retry_email(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "email update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -487,6 +504,7 @@ async fn retry_email(
 /// (Python `workers/celery_app.send_email_queue_task` parity).
 /// Permission: `email_queue_add`. Tenant-scoped by `domain_id`.
 /// Template subjects `template:<kind>` render via minijinja before send.
+#[tracing::instrument(fields(id = %id))]
 async fn send_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -497,6 +515,7 @@ async fn send_email(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = email_or_404(db, domain, &id).await else {
+        tracing::warn!("email not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -543,11 +562,14 @@ async fn send_email(
                     })),
                 )
                     .into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-                )
-                    .into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "email update failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+                    )
+                        .into_response()
+                }
             }
         }
         Ok(false) | Err(_) => {
@@ -637,6 +659,7 @@ fn tpl_str(p: &serde_json::Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_template(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -668,11 +691,14 @@ async fn create_template(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_template(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "template insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -727,6 +753,7 @@ async fn get_template(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_template(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -742,6 +769,7 @@ async fn patch_template(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("template not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -749,6 +777,7 @@ async fn patch_template(
             .into_response();
     };
     if r.domain_id != Some(domain) {
+        tracing::warn!("template not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -796,14 +825,18 @@ async fn patch_template(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_template(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "template update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_template(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -822,18 +855,24 @@ async fn delete_template(
             let am: email_templates::ActiveModel = r.into();
             match am.delete(db).await {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-                )
-                    .into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "template delete failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+                    )
+                        .into_response()
+                }
             }
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("template not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 

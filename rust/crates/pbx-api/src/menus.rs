@@ -72,6 +72,7 @@ async fn list_menus(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_menu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "menu_add") {
         return (s, j).into_response();
@@ -83,6 +84,7 @@ async fn create_menu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> i
         .map(str::trim)
         .unwrap_or("");
     if name.is_empty() {
+        tracing::warn!("menu create rejected: menu_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "menu_name required"})),
@@ -102,14 +104,18 @@ async fn create_menu(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> i
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_menu(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "menu insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn patch_menu(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -120,6 +126,7 @@ async fn patch_menu(
     }
     let db = crate::routing_db::conn().await;
     let Some(row) = menus::Entity::find_by_id(id).one(db).await.unwrap_or(None) else {
+        tracing::warn!("menu not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -138,14 +145,18 @@ async fn patch_menu(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_menu(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "menu update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_menu(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -155,6 +166,7 @@ async fn delete_menu(
     }
     let db = crate::routing_db::conn().await;
     let Some(row) = menus::Entity::find_by_id(id).one(db).await.unwrap_or(None) else {
+        tracing::warn!("menu not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -164,11 +176,14 @@ async fn delete_menu(
     let am: menus::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "menu delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -214,6 +229,7 @@ async fn list_items(
         .into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_item(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "menu_add") {
         return (s, j).into_response();
@@ -225,6 +241,7 @@ async fn create_item(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> i
         .map(str::trim)
         .unwrap_or("");
     if title.is_empty() {
+        tracing::warn!("item create rejected: menu_item_title required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "menu_item_title required"})),
@@ -261,11 +278,14 @@ async fn create_item(Extension(c): Extension<Claims>, Json(p): Json<Value>) -> i
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_item(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "item insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -291,6 +311,7 @@ async fn get_item(
     }
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn patch_item(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -305,6 +326,7 @@ async fn patch_item(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("item not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -356,14 +378,18 @@ async fn patch_item(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_item(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "item update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_item(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -377,6 +403,7 @@ async fn delete_item(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("item not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -386,11 +413,14 @@ async fn delete_item(
     let am: menu_items::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "item delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -432,6 +462,7 @@ async fn list_software(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_software(
     Extension(c): Extension<Claims>,
     Json(p): Json<Value>,
@@ -454,11 +485,14 @@ async fn create_software(
             Json(serde_json::json!({"software_uuid": r.software_uuid, "software_name": r.software_name, "software_version": r.software_version})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => {
+            tracing::error!(error = %e, "software insert failed");
+            (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
@@ -493,6 +527,7 @@ async fn list_databases(Extension(c): Extension<Claims>) -> impl IntoResponse {
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_software(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -506,6 +541,7 @@ async fn delete_software(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("software not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -515,14 +551,18 @@ async fn delete_software(
     let am: software::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "software delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn patch_notification(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -537,6 +577,7 @@ async fn patch_notification(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("notification not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -561,14 +602,18 @@ async fn patch_notification(
             Json(serde_json::json!({"notification_uuid": r.notification_uuid, "project_notifications": r.project_notifications, "project_events": project_events, "project_news": project_news, "project_notification_method": project_notification_method, "project_notification_recipient": project_notification_recipient, "project_releases": project_releases, "project_security": project_security})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => {
+            tracing::error!(error = %e, "notification update failed");
+            (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("update failed: {e}")})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_database(
     Extension(c): Extension<Claims>,
     Json(p): Json<Value>,
@@ -597,14 +642,18 @@ async fn create_database(
             Json(serde_json::json!({"database_uuid": r.database_uuid, "database_name": r.database_name, "database_type": r.database_type})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => {
+            tracing::error!(error = %e, "database insert failed");
+            (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn patch_database(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -619,6 +668,7 @@ async fn patch_database(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("database not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -657,14 +707,18 @@ async fn patch_database(
             Json(serde_json::json!({"database_uuid": r.database_uuid, "database_name": r.database_name, "database_type": r.database_type})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => {
+            tracing::error!(error = %e, "database update failed");
+            (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("update failed: {e}")})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_database(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -678,6 +732,7 @@ async fn delete_database(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("database not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -687,11 +742,14 @@ async fn delete_database(
     let am: databases::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "database delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

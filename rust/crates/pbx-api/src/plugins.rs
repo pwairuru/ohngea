@@ -373,7 +373,6 @@ async fn available_plugins() -> impl IntoResponse {
 /// (`plugins/example/plugin.wasm`) runs through `PluginSandbox` and its
 /// output is embedded additively (`sandbox`) — proves the exec path without
 /// changing the `{plugin, status}` contract.
-#[tracing::instrument(skip(claims), fields(username = %claims.username))]
 async fn example_handler(
     Extension(claims): Extension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
@@ -487,7 +486,9 @@ async fn toggle_plugin(
         Some(row) => {
             let mut am: domain_plugins::ActiveModel = row.into();
             am.enabled = Set(enabled);
-            let _ = am.update(db).await;
+            if let Err(e) = am.update(db).await {
+                tracing::warn!(error = %e, "plugin toggle update failed");
+            }
         }
         None => {
             let am = domain_plugins::ActiveModel {
@@ -497,7 +498,9 @@ async fn toggle_plugin(
                 enabled: Set(enabled),
                 created_at: Set(crate::routing_db::now()),
             };
-            let _ = am.insert(db).await;
+            if let Err(e) = am.insert(db).await {
+                tracing::warn!(error = %e, "plugin toggle insert failed");
+            }
         }
     }
     (
@@ -552,7 +555,9 @@ async fn toggle_app(
         Some(row) => {
             let mut am: domain_apps::ActiveModel = row.into();
             am.enabled = Set(enabled);
-            let _ = am.update(db).await;
+            if let Err(e) = am.update(db).await {
+                tracing::warn!(error = %e, "app toggle update failed");
+            }
         }
         None => {
             let am = domain_apps::ActiveModel {
@@ -562,7 +567,9 @@ async fn toggle_app(
                 enabled: Set(enabled),
                 created_at: Set(crate::routing_db::now()),
             };
-            let _ = am.insert(db).await;
+            if let Err(e) = am.insert(db).await {
+                tracing::warn!(error = %e, "app toggle insert failed");
+            }
         }
     }
     (

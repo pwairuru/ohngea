@@ -78,6 +78,7 @@ struct ContactPatch {
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn create_contact(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -88,6 +89,7 @@ async fn create_contact(
     let name = sstr(&payload, &["name"]).unwrap_or_default();
     let number = sstr(&payload, &["number"]).unwrap_or_default();
     if name.trim().is_empty() || number.trim().is_empty() {
+        tracing::warn!("contact create rejected: name and number required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "name and number required"})),
@@ -125,11 +127,14 @@ async fn create_contact(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_contact(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "contact insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -184,6 +189,7 @@ async fn get_contact(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_contact(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -200,6 +206,7 @@ async fn patch_contact(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("contact not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -243,14 +250,18 @@ async fn patch_contact(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_contact(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "contact update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_contact(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -266,6 +277,7 @@ async fn delete_contact(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("contact not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -321,11 +333,14 @@ async fn delete_contact(
     let am: contacts::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "contact delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -455,6 +470,7 @@ async fn list_link_child(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(child = %child))]
 async fn create_link_child(
     claims: Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, child)): axum::extract::Path<(uuid::Uuid, String)>,
@@ -466,6 +482,7 @@ async fn create_link_child(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("link child not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -622,11 +639,14 @@ async fn create_link_child(
     };
     match out {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(detail) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": detail})),
-        )
-            .into_response(),
+        Err(detail) => {
+            tracing::error!(error = %detail, "link child insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": detail})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -715,6 +735,7 @@ async fn list_addresses(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_address(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -726,6 +747,7 @@ async fn create_address(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("address not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -785,11 +807,14 @@ async fn create_address(
             Json(serde_json::json!({"contact_address_uuid": r.contact_address_uuid, "contact_uuid": r.contact_uuid, "address_street": r.address_street, "address_label": r.address_label, "address_label_custom": r.address_label, "address_latitude": r.address_latitude, "address_longitude": r.address_longitude})),
         )
             .into_response(),
-        Err(e) => (
+        Err(e) => {
+            tracing::error!(error = %e, "address insert failed");
+            (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
@@ -836,6 +861,7 @@ async fn list_phones(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_phone(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -847,6 +873,7 @@ async fn create_phone(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("phone not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -860,6 +887,7 @@ async fn create_phone(
         .map(str::trim)
         .unwrap_or("");
     if number.is_empty() {
+        tracing::warn!("phone create rejected: phone_number required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "phone_number required"})),
@@ -913,7 +941,10 @@ async fn create_phone(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(serde_json::json!({"contact_phone_uuid": r.contact_phone_uuid, "contact_uuid": r.contact_uuid, "phone_number": r.phone_number, "phone_label": r.phone_label, "phone_label_custom": r.phone_label, "phone_country_code": r.phone_country_code, "phone_extension": r.phone_extension, "phone_speed_dial": r.phone_speed_dial, "phone_description": r.phone_description, "phone_primary": r.phone_primary, "phone_type_voice": r.phone_type_voice, "phone_type_fax": r.phone_type_fax, "phone_type_video": r.phone_type_video, "phone_type_text": r.phone_type_text}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "phone insert failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response()
+        }
     }
 }
 
@@ -960,6 +991,7 @@ async fn list_emails(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_email(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -971,6 +1003,7 @@ async fn create_email(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("email not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -984,6 +1017,7 @@ async fn create_email(
         .map(str::trim)
         .unwrap_or("");
     if addr.is_empty() {
+        tracing::warn!("email create rejected: email_address required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "email_address required"})),
@@ -1006,7 +1040,10 @@ async fn create_email(
     };
     match am.insert(db).await {
         Ok(_) => (StatusCode::CREATED, Json(serde_json::json!({"contact_email_uuid": cid, "contact_uuid": id, "email_address": addr}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "email insert failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response()
+        }
     }
 }
 
@@ -1053,6 +1090,7 @@ async fn list_urls(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_url(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -1064,6 +1102,7 @@ async fn create_url(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("url not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1077,6 +1116,7 @@ async fn create_url(
         .map(str::trim)
         .unwrap_or("");
     if addr.is_empty() {
+        tracing::warn!("url create rejected: url_address required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "url_address required"})),
@@ -1124,7 +1164,10 @@ async fn create_url(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(serde_json::json!({"contact_url_uuid": r.contact_url_uuid, "contact_uuid": r.contact_uuid, "url_address": r.url_address, "url_label": r.url_label, "url_label_custom": r.url_label, "url_type": r.url_type, "url_primary": r.url_primary, "url_description": r.url_description}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "url insert failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"detail": format!("insert failed: {e}")}))).into_response()
+        }
     }
 }
 
@@ -1171,6 +1214,7 @@ async fn list_notes(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_note(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -1182,6 +1226,7 @@ async fn create_note(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("note not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1195,6 +1240,7 @@ async fn create_note(
         .map(str::trim)
         .unwrap_or("");
     if note.is_empty() {
+        tracing::warn!("note create rejected: contact_note required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "contact_note required"})),
@@ -1216,11 +1262,14 @@ async fn create_note(
             Json(serde_json::json!({"contact_note_uuid": cid, "contact_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "note insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1262,6 +1311,7 @@ async fn list_child_generic(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(child = %child))]
 async fn create_child_generic(
     claims: Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, child)): axum::extract::Path<(uuid::Uuid, String)>,
@@ -1291,14 +1341,18 @@ async fn create_child_generic(
                 .await
                 .into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "unknown child"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("child generic create rejected: unknown child");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "unknown child"})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(child = %child, cid = %cid))]
 async fn delete_child_generic(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, child, cid)): axum::extract::Path<(uuid::Uuid, String, uuid::Uuid)>,
@@ -1309,6 +1363,7 @@ async fn delete_child_generic(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if contact_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("child generic not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1482,11 +1537,12 @@ async fn delete_child_generic(
             }
         }
         _ => {
+            tracing::warn!("child generic delete rejected: unknown child");
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"detail": "unknown child"})),
             )
-                .into_response()
+                .into_response();
         }
     };
     if deleted {

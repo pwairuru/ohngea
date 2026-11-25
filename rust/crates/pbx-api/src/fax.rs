@@ -117,6 +117,7 @@ async fn health_fax() -> impl IntoResponse {
     Json(serde_json::json!({"status": "ok", "service": "fax"}))
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_fax(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -135,6 +136,7 @@ async fn create_fax(
         .map(str::trim)
         .unwrap_or("");
     if !valid_ext(ext) {
+        tracing::warn!("fax create rejected: fax_extension required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "fax_extension required"})),
@@ -142,6 +144,7 @@ async fn create_fax(
             .into_response();
     }
     if name.is_empty() {
+        tracing::warn!("fax create rejected: fax_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "fax_name required"})),
@@ -266,11 +269,14 @@ async fn create_fax(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "fax insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -363,6 +369,7 @@ async fn get_fax(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_fax(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -375,6 +382,7 @@ async fn patch_fax(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = fax_or_404(db, domain, &id).await else {
+        tracing::warn!("fax not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax not found"})),
@@ -476,14 +484,18 @@ async fn patch_fax(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_fax(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "fax update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_fax(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -510,6 +522,7 @@ async fn delete_fax(
         .exec(db)
         .await;
     let Some(r) = fax_or_404(db, domain, &id).await else {
+        tracing::warn!("fax not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax not found"})),
@@ -519,11 +532,14 @@ async fn delete_fax(
     let am: faxes::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "fax delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -577,6 +593,7 @@ async fn list_files(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn upload_file(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -588,6 +605,7 @@ async fn upload_file(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if fax_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("file not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax not found"})),
@@ -637,11 +655,14 @@ async fn upload_file(
             Json(serde_json::json!({"fax_file_uuid": fid, "fax_uuid": id})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "file insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -741,6 +762,7 @@ async fn list_users(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn send_fax(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -752,6 +774,7 @@ async fn send_fax(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(f) = fax_or_404(db, domain, &id).await else {
+        tracing::warn!("fax not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax not found"})),
@@ -764,6 +787,7 @@ async fn send_fax(
         .map(str::trim)
         .unwrap_or("");
     if dest.is_empty() {
+        tracing::warn!("fax submit rejected: destination required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "destination required"})),
@@ -799,6 +823,7 @@ async fn send_fax(
         fax_response: Set(None),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("fax insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -818,6 +843,7 @@ async fn send_fax(
 }
 
 // ---- fax_queue (legacy submit path + full CRUD) ----
+#[tracing::instrument(skip(payload))]
 async fn submit_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -836,6 +862,7 @@ async fn submit_queue(
         .unwrap_or("")
         .trim();
     if ext.is_empty() || dest.is_empty() {
+        tracing::warn!("queue submit rejected: fax_extension/destination required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "fax_extension/destination required"})),
@@ -998,6 +1025,7 @@ async fn get_queue(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1010,6 +1038,7 @@ async fn patch_queue(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = queue_or_404(db, domain, &id).await else {
+        tracing::warn!("queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax queue not found"})),
@@ -1097,14 +1126,18 @@ async fn patch_queue(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_queue(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "queue update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1115,6 +1148,7 @@ async fn delete_queue(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = queue_or_404(db, domain, &id).await else {
+        tracing::warn!("queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax queue not found"})),
@@ -1124,11 +1158,14 @@ async fn delete_queue(
     let am: fax_queue::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "queue delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1160,6 +1197,7 @@ async fn status_queue(
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn retry_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1170,6 +1208,7 @@ async fn retry_queue(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = queue_or_404(db, domain, &id).await else {
+        tracing::warn!("queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Fax queue not found"})),
@@ -1187,11 +1226,14 @@ async fn retry_queue(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "queue update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

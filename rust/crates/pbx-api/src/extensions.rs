@@ -572,6 +572,7 @@ async fn create_extension(
     }
     let ext = payload.extension.trim().to_owned();
     if let Err(msg) = validate(&ext) {
+        tracing::warn!(extension = %ext, detail = msg, "extension create rejected: invalid extension");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": msg})),
@@ -598,6 +599,7 @@ async fn create_extension(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => id,
                 Err(_) => {
+                    tracing::warn!("extension create rejected: domain_id must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_id must be a UUID"})),
@@ -629,6 +631,7 @@ async fn create_extension(
             .await
             .unwrap_or(0);
         if total >= limit.max(0) as u64 {
+            tracing::warn!("extension create rejected");
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -1168,6 +1171,7 @@ async fn patch_extension(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(id),
                 Err(_) => {
+                    tracing::warn!("extension update rejected: domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID"})),
@@ -1178,6 +1182,7 @@ async fn patch_extension(
         }
     }
     if let Err(detail) = apply_patch(&mut am, &payload) {
+        tracing::warn!("extension update rejected");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": detail})),
@@ -1264,6 +1269,7 @@ async fn batch_create_extensions(
         {
             Ok(v) => v,
             Err(e) => {
+                tracing::warn!("batch create operation rejected");
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({"detail": format!("invalid batch: {e}")})),
@@ -1282,6 +1288,7 @@ async fn batch_create_extensions(
         let base: i64 = match start.parse() {
             Ok(n) => n,
             Err(_) => {
+                tracing::warn!("batch create operation rejected: range start must be numeric");
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({"detail": "range start must be numeric"})),
@@ -1304,6 +1311,7 @@ async fn batch_create_extensions(
             match serde_json::from_value::<ExtensionCreate>(row) {
                 Ok(item) => out.push(item),
                 Err(e) => {
+                    tracing::warn!("batch create operation rejected");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": format!("invalid range template: {e}")})),
@@ -1314,6 +1322,7 @@ async fn batch_create_extensions(
         }
         out
     } else {
+        tracing::warn!("batch create operation rejected: expected array or range object");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "expected array or {start, range} object"})),
@@ -1344,6 +1353,7 @@ async fn batch_create_extensions(
             .unwrap_or(0);
         let left = (limit.max(0) as u64).saturating_sub(total);
         if left == 0 {
+            tracing::warn!("batch create operation rejected");
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -1365,6 +1375,7 @@ async fn batch_create_extensions(
         }
         let ext = item.extension.trim().to_owned();
         if let Err(msg) = validate(&ext) {
+            tracing::warn!(extension = %ext, detail = msg, "extension batch rejected: invalid extension");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": format!("invalid extension {ext}: {msg}")})),
@@ -1385,6 +1396,7 @@ async fn batch_create_extensions(
                 skipped += 1;
                 continue;
             }
+            tracing::warn!("batch create operation rejected");
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({"detail": format!("Extension {ext} already exists")})),
@@ -1521,6 +1533,7 @@ async fn copy_extension(
         .unwrap_or("")
         .to_owned();
     if let Err(msg) = validate(&new_ext) {
+        tracing::warn!("extension copy rejected");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": msg})),
@@ -1530,6 +1543,7 @@ async fn copy_extension(
     let db = crate::routing_db::conn().await;
     let domain_id = crate::routing_db::tenant_domain(db, &claims).await;
     if over_limit(db, domain_id).await.is_some() {
+        tracing::warn!("extension copy rejected: maximum extensions reached");
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"detail": "maximum extensions reached"})),

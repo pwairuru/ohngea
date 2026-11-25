@@ -475,6 +475,7 @@ fn cc_spec(
     }
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<QueueCreate>,
@@ -549,6 +550,7 @@ async fn create_queue(
         updated_at: Set(now),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("queue insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -591,6 +593,7 @@ async fn create_queue(
                 if let Err(e) =
                     crate::ring_groups::sync_app_dialplan(db, Some(domain), dp, &spec).await
                 {
+                    tracing::error!(error = %e, "queue insert failed");
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(serde_json::json!({"detail": e})),
@@ -676,6 +679,7 @@ async fn get_queue(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -688,6 +692,7 @@ async fn patch_queue(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = queue_or_404(db, domain, &id).await else {
+        tracing::warn!("queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call center not found"})),
@@ -811,6 +816,7 @@ async fn patch_queue(
                     if let Err(e) =
                         crate::ring_groups::sync_app_dialplan(db, Some(domain), dp, &spec).await
                     {
+                        tracing::error!(error = %e, "queue update failed");
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(serde_json::json!({"detail": e})),
@@ -853,14 +859,18 @@ async fn patch_queue(
                 }
             }
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "queue update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -891,6 +901,7 @@ async fn delete_queue(
         let _ = tam.delete(db).await;
     }
     let Some(r) = queue_or_404(db, domain, &id).await else {
+        tracing::warn!("queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call center not found"})),
@@ -911,11 +922,14 @@ async fn delete_queue(
             propagate_cc(Some(&fs_name));
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "queue delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -958,6 +972,7 @@ async fn insert_agent(
         .map_err(|e| format!("insert failed: {e}"))
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_agent_legacy(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<AgentCreate>,
@@ -1041,6 +1056,7 @@ async fn list_agents(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(qid = %qid))]
 async fn create_agent_nested(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(qid): axum::extract::Path<String>,
@@ -1083,6 +1099,7 @@ async fn agent_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(aid = %aid))]
 async fn patch_agent(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((qid, aid)): axum::extract::Path<(String, String)>,
@@ -1095,6 +1112,7 @@ async fn patch_agent(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = agent_or_404(db, domain, &qid, &aid).await else {
+        tracing::warn!("agent not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Agent not found"})),
@@ -1117,14 +1135,18 @@ async fn patch_agent(
             propagate_cc(fs_name.as_deref());
             (StatusCode::OK, Json(ser_agent(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "agent update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(aid = %aid))]
 async fn delete_agent(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((qid, aid)): axum::extract::Path<(String, String)>,
@@ -1135,6 +1157,7 @@ async fn delete_agent(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = agent_or_404(db, domain, &qid, &aid).await else {
+        tracing::warn!("agent not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Agent not found"})),
@@ -1148,11 +1171,14 @@ async fn delete_agent(
             propagate_cc(fs_name.as_deref());
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "agent delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1198,6 +1224,7 @@ async fn list_tiers(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(qid = %qid))]
 async fn create_tier(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(qid): axum::extract::Path<String>,
@@ -1209,6 +1236,7 @@ async fn create_tier(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if queue_or_404(db, domain, &qid).await.is_none() {
+        tracing::warn!("tier not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Call center not found"})),
@@ -1216,6 +1244,7 @@ async fn create_tier(
             .into_response();
     }
     if payload.agent_name.trim().is_empty() {
+        tracing::warn!("tier create rejected: agent_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "agent_name required"})),
@@ -1251,11 +1280,14 @@ async fn create_tier(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "tier insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1273,6 +1305,7 @@ async fn tier_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(tid = %tid))]
 async fn patch_tier(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((qid, tid)): axum::extract::Path<(String, String)>,
@@ -1285,6 +1318,7 @@ async fn patch_tier(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = tier_or_404(db, domain, &qid, &tid).await else {
+        tracing::warn!("tier not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Tier not found"})),
@@ -1308,14 +1342,18 @@ async fn patch_tier(
             propagate_cc(fs_name.as_deref());
             (StatusCode::OK, Json(ser_tier(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "tier update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(tid = %tid))]
 async fn delete_tier(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((qid, tid)): axum::extract::Path<(String, String)>,
@@ -1326,6 +1364,7 @@ async fn delete_tier(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = tier_or_404(db, domain, &qid, &tid).await else {
+        tracing::warn!("tier not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Tier not found"})),
@@ -1340,14 +1379,18 @@ async fn delete_tier(
             propagate_cc(fs_name.as_deref());
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "tier delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(payload), fields(qid = %qid))]
 async fn join_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(qid): axum::extract::Path<String>,
@@ -1359,6 +1402,7 @@ async fn join_queue(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if queue_or_404(db, domain, &qid).await.is_none() {
+        tracing::warn!("join queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "queue not found"})),
@@ -1373,6 +1417,7 @@ async fn join_queue(
         .await
         .unwrap_or(None);
     if agent.is_none() {
+        tracing::warn!("join queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "agent not found"})),

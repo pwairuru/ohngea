@@ -381,6 +381,7 @@ fn valid_extension(_ext: &str) -> bool {
     true
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_rg(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<RingGroupCreate>,
@@ -396,6 +397,7 @@ async fn create_rg(
             .into_response();
     }
     if !valid_extension(&payload.extension) {
+        tracing::warn!("rg create rejected: extension must be 2-7 digits");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "extension must be 2-7 digits"})),
@@ -444,6 +446,7 @@ async fn create_rg(
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(db).await {
+        tracing::error!(error = %e, "rg insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -482,6 +485,7 @@ async fn create_rg(
         payload.description.clone(),
     );
     if let Err(e) = sync_app_dialplan(db, Some(domain), dp_id, &spec).await {
+        tracing::error!(error = %e, "rg insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": e})),
@@ -666,6 +670,7 @@ async fn rg_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_rg(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -678,6 +683,7 @@ async fn patch_rg(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = rg_or_404(db, domain, &id).await else {
+        tracing::warn!("rg not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Ring group not found"})),
@@ -760,6 +766,7 @@ async fn patch_rg(
                 r.description.clone(),
             );
             if let Err(e) = sync_app_dialplan(db, Some(domain), dp_id, &spec).await {
+                tracing::error!(error = %e, "rg update failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"detail": e})),
@@ -788,14 +795,18 @@ async fn patch_rg(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "rg update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_rg(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -806,6 +817,7 @@ async fn delete_rg(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = rg_or_404(db, domain, &id).await else {
+        tracing::warn!("rg not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Ring group not found"})),
@@ -831,11 +843,14 @@ async fn delete_rg(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "rg delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 // Dialplan for a ring group (sequential/simultaneous bridge of members).

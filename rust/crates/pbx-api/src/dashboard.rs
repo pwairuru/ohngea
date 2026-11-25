@@ -60,6 +60,7 @@ fn ser_dashboard(r: &dashboards::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(p))]
 async fn create_dashboard(
     Extension(c): Extension<Claims>,
     Json(p): Json<Value>,
@@ -69,6 +70,7 @@ async fn create_dashboard(
     }
     let name = s(&p, &["dashboard_name", "name"]).unwrap_or_default();
     if name.is_empty() {
+        tracing::warn!("dashboard create rejected: dashboard_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "dashboard_name required"})),
@@ -90,11 +92,14 @@ async fn create_dashboard(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_dashboard(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "dashboard insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -170,6 +175,7 @@ fn ser_widget(r: &dashboard_widgets::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(p), fields(id = %id))]
 async fn create_widget(
     Extension(c): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -186,6 +192,7 @@ async fn create_widget(
         .await
         .unwrap_or(None);
     if parent.is_none() {
+        tracing::warn!("widget not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "dashboard not found"})),
@@ -231,11 +238,14 @@ async fn create_widget(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_widget(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "widget insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -318,6 +328,7 @@ async fn list_widget_groups(
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(wid = %wid))]
 async fn assign_widget_group(
     Extension(c): Extension<Claims>,
     axum::extract::Path((id, wid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -328,6 +339,7 @@ async fn assign_widget_group(
     }
     let db = crate::routing_db::conn().await;
     if !widget_visible(db, &c, &wid, &id).await {
+        tracing::warn!("widget group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -339,6 +351,7 @@ async fn assign_widget_group(
         .and_then(|v| v.as_str())
         .and_then(|v| v.parse::<uuid::Uuid>().ok())
     else {
+        tracing::warn!("widget group assign rejected: group_uuid must be a UUID");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "group_uuid must be a UUID"})),
@@ -354,14 +367,18 @@ async fn assign_widget_group(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_widget_group(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "widget group insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(wid = %wid, gid = %gid))]
 async fn unassign_widget_group(
     Extension(c): Extension<Claims>,
     axum::extract::Path((id, wid, gid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
@@ -371,6 +388,7 @@ async fn unassign_widget_group(
     }
     let db = crate::routing_db::conn().await;
     if !widget_visible(db, &c, &wid, &id).await {
+        tracing::warn!("widget group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -383,6 +401,7 @@ async fn unassign_widget_group(
         .unwrap_or(None)
         .filter(|r| r.dashboard_widget_uuid == Some(wid))
     else {
+        tracing::warn!("widget group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -392,11 +411,14 @@ async fn unassign_widget_group(
     let am: pbx_db::entities::dashboard_widget_groups::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "widget group delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

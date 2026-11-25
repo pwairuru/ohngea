@@ -115,6 +115,7 @@ fn ser_ext_setting(r: &extension_settings::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_ext_setting(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -160,11 +161,14 @@ async fn create_ext_setting(
             propagate_dir();
             (StatusCode::CREATED, Json(ser_ext_setting(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ext setting insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -221,6 +225,7 @@ async fn get_ext_setting(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_ext_setting(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -237,6 +242,7 @@ async fn patch_ext_setting(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("ext setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -244,6 +250,7 @@ async fn patch_ext_setting(
             .into_response();
     };
     if r.domain_id != domain {
+        tracing::warn!("ext setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -271,14 +278,18 @@ async fn patch_ext_setting(
             propagate_dir();
             (StatusCode::OK, Json(ser_ext_setting(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ext setting update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_ext_setting(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -299,11 +310,14 @@ async fn delete_ext_setting(
             propagate_dir();
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("ext setting not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -321,6 +335,7 @@ fn ser_sofia(r: &sofia_global_settings::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_sofia(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -356,6 +371,7 @@ async fn create_sofia(
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("UNIQUE") || msg.contains("unique") || msg.contains("duplicate") {
+                tracing::warn!("sofia create rejected: duplicate");
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({"detail": "duplicate"})),
@@ -405,6 +421,7 @@ async fn get_sofia(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_sofia(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -420,6 +437,7 @@ async fn patch_sofia(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("sofia not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -446,14 +464,18 @@ async fn patch_sofia(
             propagate_sofia_conf();
             (StatusCode::OK, Json(ser_sofia(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "sofia update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_sofia(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -473,11 +495,14 @@ async fn delete_sofia(
             propagate_sofia_conf();
             StatusCode::NO_CONTENT.into_response()
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        None => {
+            tracing::warn!("sofia not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -492,6 +517,7 @@ fn ser_call_rec(r: &call_recordings::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_call_rec(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -512,11 +538,14 @@ async fn create_call_rec(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_call_rec(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call rec insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -574,6 +603,7 @@ async fn get_call_rec(
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_call_rec(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -595,11 +625,14 @@ async fn delete_call_rec(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("call rec not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -628,6 +661,7 @@ fn ser_call_flow(r: &call_flows::Model) -> Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_call_flow(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<Value>,
@@ -677,11 +711,14 @@ async fn create_call_flow(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_call_flow(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call flow insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -739,6 +776,7 @@ async fn get_call_flow(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_call_flow(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -755,6 +793,7 @@ async fn patch_call_flow(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("call flow not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -762,6 +801,7 @@ async fn patch_call_flow(
             .into_response();
     };
     if r.domain_id != Some(domain) {
+        tracing::warn!("call flow not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -782,14 +822,18 @@ async fn patch_call_flow(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_call_flow(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call flow update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_call_flow(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -809,11 +853,14 @@ async fn delete_call_flow(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("call flow not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 

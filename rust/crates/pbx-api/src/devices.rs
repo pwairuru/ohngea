@@ -87,6 +87,7 @@ async fn create_device(
         return (s, j).into_response();
     }
     if !valid_mac(&payload.mac) {
+        tracing::warn!(mac = %payload.mac, "device create rejected: invalid mac");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "mac must match XX:XX:XX:XX:XX:XX"})),
@@ -94,6 +95,7 @@ async fn create_device(
             .into_response();
     }
     if payload.vendor.trim().is_empty() {
+        tracing::warn!(mac = %payload.mac, "device create rejected: vendor required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "vendor required"})),
@@ -109,6 +111,7 @@ async fn create_device(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => id,
                 Err(_) => {
+                    tracing::warn!("device create rejected: device_domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "device_domain_uuid must be a UUID"})),
@@ -129,6 +132,7 @@ async fn create_device(
         .await
         .unwrap_or(None);
     if exists.is_some() {
+        tracing::warn!("device create rejected: device exists");
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail": "device exists"})),
@@ -585,6 +589,7 @@ async fn patch_device(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => am.domain_id = Set(Some(id)),
                 Err(_) => {
+                    tracing::warn!("device update rejected: domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID"})),
@@ -596,6 +601,7 @@ async fn patch_device(
     }
     if let Some(mac) = payload.get("mac").and_then(|v| v.as_str()) {
         if !valid_mac(mac) {
+            tracing::warn!(mac = mac, "device update rejected: invalid mac");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "mac must match XX:XX:XX:XX:XX:XX"})),
@@ -606,6 +612,7 @@ async fn patch_device(
     }
     if let Some(vendor) = payload.get("vendor").and_then(|v| v.as_str()) {
         if vendor.trim().is_empty() {
+            tracing::warn!("device update rejected: vendor required");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "vendor required"})),
@@ -806,6 +813,7 @@ async fn create_key(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if device_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("key not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1008,6 +1016,7 @@ async fn create_line(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if device_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("line not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1220,6 +1229,7 @@ async fn create_setting(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     if device_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1232,6 +1242,7 @@ async fn create_setting(
         .map(str::trim)
         .unwrap_or("");
     if name.is_empty() {
+        tracing::warn!("setting create rejected: device_setting_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "device_setting_name required"})),
@@ -1429,6 +1440,7 @@ async fn create_profile(
         .map(str::trim)
         .unwrap_or("");
     if name.is_empty() {
+        tracing::warn!("profile create rejected: device_profile_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "device_profile_name required"})),

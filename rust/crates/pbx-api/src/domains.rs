@@ -59,9 +59,11 @@ async fn bootstrap_status() -> impl IntoResponse {
     Json(serde_json::json!({"needs_setup": !has, "has_domains": has_domains}))
 }
 
+#[tracing::instrument(skip(payload))]
 async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
     let name = payload.domain_name.trim().to_owned();
     if name.is_empty() {
+        tracing::warn!("bootstrap operation rejected: domain_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "domain_name required"})),
@@ -76,6 +78,7 @@ async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
         .unwrap_or(None)
         .is_some()
     {
+        tracing::warn!("bootstrap operation rejected: already bootstrapped");
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail": "already bootstrapped"})),
@@ -95,6 +98,7 @@ async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(db).await {
+        tracing::error!(error = %e, "bootstrap insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -127,7 +131,9 @@ async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
     let admin_username = match seed_result {
         Ok(u) => u,
         Err(e) => {
+            tracing::error!(error = %e, "bootstrap operation failed");
             let _ = domains::Entity::delete_by_id(id).exec(db).await;
+            tracing::debug!("bootstrap rollback done");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("bootstrap seed failed: {e}")})),
@@ -145,6 +151,7 @@ async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
     )
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_domain(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<DomainCreate>,
@@ -167,6 +174,7 @@ async fn create_domain(
         .await
         .unwrap_or(None);
     if exists.is_some() {
+        tracing::warn!("domain create rejected: domain exists");
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail": "domain exists"})),
@@ -187,6 +195,7 @@ async fn create_domain(
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(db).await {
+        tracing::error!(error = %e, "domain insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -307,6 +316,7 @@ pub fn domains_router() -> Router {
         .layer(axum::middleware::from_fn(crate::require_tenant))
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_domain(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -321,6 +331,7 @@ async fn patch_domain(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -348,11 +359,14 @@ async fn patch_domain(
             Json(serde_json::json!({"domain_id": r.domain_id, "domain_name": r.domain_name})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "domain update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -374,6 +388,7 @@ macro_rules! count_blockers {
     }};
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_domain(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -385,6 +400,7 @@ async fn delete_domain(
     if id != crate::routing_db::domain(&claims)
         && !crate::tenant::has_permission(&claims, "domain_all")
     {
+        tracing::warn!("domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -398,6 +414,7 @@ async fn delete_domain(
         .unwrap_or(None)
         .is_none()
     {
+        tracing::warn!("domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -458,6 +475,7 @@ async fn delete_domain(
         );
     }
     if !blockers.is_empty() {
+        tracing::warn!("domain delete rejected: domain has dependent rows");
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -513,10 +531,13 @@ async fn delete_domain(
     }
     match domains::Entity::delete_by_id(id).exec(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "domain delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }

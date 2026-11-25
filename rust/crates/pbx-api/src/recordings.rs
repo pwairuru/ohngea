@@ -38,6 +38,7 @@ struct RecordingCreate {
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn create_rec(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<RecordingCreate>,
@@ -61,6 +62,7 @@ async fn create_rec(
         payload.name.trim().to_owned()
     };
     if name.is_empty() {
+        tracing::warn!("rec create rejected: name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "name required"})),
@@ -84,6 +86,7 @@ async fn create_rec(
         updated_at: Set(now),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("rec insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -247,6 +250,7 @@ async fn playback_rec(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_rec(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -261,6 +265,7 @@ async fn patch_rec(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = rec_or_404(db, domain, &id).await else {
+        tracing::warn!("rec not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -306,14 +311,18 @@ async fn patch_rec(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_rec(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "rec update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_rec(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -326,6 +335,7 @@ async fn delete_rec(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = rec_or_404(db, domain, &id).await else {
+        tracing::warn!("rec not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -335,11 +345,14 @@ async fn delete_rec(
     let am: recordings::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "rec delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

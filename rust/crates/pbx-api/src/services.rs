@@ -78,6 +78,7 @@ fn ser(r: &services::Model) -> serde_json::Value {
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn create_service(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<ServiceCreate>,
@@ -106,11 +107,14 @@ async fn create_service(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "service insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -175,6 +179,7 @@ async fn get_service(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_service(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -189,6 +194,7 @@ async fn patch_service(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("service not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Service not found"})),
@@ -248,14 +254,18 @@ async fn patch_service(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "service update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_service(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -269,6 +279,7 @@ async fn delete_service(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("service not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Service not found"})),
@@ -278,11 +289,14 @@ async fn delete_service(
     let am: services::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "service delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

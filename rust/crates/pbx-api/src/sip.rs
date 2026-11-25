@@ -58,6 +58,7 @@ async fn profile_name_of<C: sea_orm::ConnectionTrait>(db: &C, puid: &uuid::Uuid)
         .map(|p| p.name)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_profile(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -71,6 +72,7 @@ async fn create_profile(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -146,6 +148,7 @@ async fn create_profile(
     let row = match am.insert(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -223,6 +226,7 @@ async fn get_profile(
     }
 }
 
+#[tracing::instrument(skip(patch), fields(id = %id))]
 async fn patch_profile(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -236,6 +240,7 @@ async fn patch_profile(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -245,6 +250,7 @@ async fn patch_profile(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("profile not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -258,6 +264,7 @@ async fn patch_profile(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("profile not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -326,6 +333,7 @@ async fn patch_profile(
     let row = match am.update(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -338,6 +346,7 @@ async fn patch_profile(
     (StatusCode::OK, Json(profile_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_profile(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -349,6 +358,7 @@ async fn delete_profile(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -358,6 +368,7 @@ async fn delete_profile(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("profile not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -379,11 +390,14 @@ async fn delete_profile(
             propagate_profile(&name.unwrap_or_else(|| "deleted".to_owned()));
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("profile not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -423,6 +437,7 @@ async fn list_profile_domains(
     Json(serde_json::json!({"data": items, "total": total})).into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(pid = %pid))]
 async fn create_profile_domain(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(pid): axum::extract::Path<String>,
@@ -436,6 +451,7 @@ async fn create_profile_domain(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -444,6 +460,7 @@ async fn create_profile_domain(
         }
     };
     let Ok(puid) = pid.parse::<uuid::Uuid>() else {
+        tracing::warn!("profile domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "profile not found"})),
@@ -475,6 +492,7 @@ async fn create_profile_domain(
     let row = match am.insert(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile domain insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -489,6 +507,7 @@ async fn create_profile_domain(
     (StatusCode::CREATED, Json(domain_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(skip(patch), fields(did = %did))]
 async fn patch_profile_domain(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path((pid, did)): axum::extract::Path<(String, String)>,
@@ -501,6 +520,7 @@ async fn patch_profile_domain(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -509,6 +529,7 @@ async fn patch_profile_domain(
         }
     };
     let (Ok(puid), Ok(duid)) = (pid.parse::<uuid::Uuid>(), did.parse::<uuid::Uuid>()) else {
+        tracing::warn!("profile domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -522,6 +543,7 @@ async fn patch_profile_domain(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("profile domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -535,6 +557,7 @@ async fn patch_profile_domain(
     let row = match am.update(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile domain update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -549,6 +572,7 @@ async fn patch_profile_domain(
     (StatusCode::OK, Json(domain_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(fields(did = %did))]
 async fn delete_profile_domain(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path((pid, did)): axum::extract::Path<(String, String)>,
@@ -560,6 +584,7 @@ async fn delete_profile_domain(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -568,6 +593,7 @@ async fn delete_profile_domain(
         }
     };
     let (Ok(puid), Ok(duid)) = (pid.parse::<uuid::Uuid>(), did.parse::<uuid::Uuid>()) else {
+        tracing::warn!("profile domain not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -587,11 +613,14 @@ async fn delete_profile_domain(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("profile domain not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -631,6 +660,7 @@ async fn list_profile_settings(
     Json(serde_json::json!({"data": items, "total": total})).into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(pid = %pid))]
 async fn create_profile_setting(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(pid): axum::extract::Path<String>,
@@ -644,6 +674,7 @@ async fn create_profile_setting(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -652,6 +683,7 @@ async fn create_profile_setting(
         }
     };
     let Ok(puid) = pid.parse::<uuid::Uuid>() else {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "profile not found"})),
@@ -684,6 +716,7 @@ async fn create_profile_setting(
     let row = match am.insert(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile setting insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -698,6 +731,7 @@ async fn create_profile_setting(
     (StatusCode::CREATED, Json(setting_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(skip(patch), fields(sid = %sid))]
 async fn patch_profile_setting(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path((pid, sid)): axum::extract::Path<(String, String)>,
@@ -710,6 +744,7 @@ async fn patch_profile_setting(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -718,6 +753,7 @@ async fn patch_profile_setting(
         }
     };
     let (Ok(puid), Ok(suid)) = (pid.parse::<uuid::Uuid>(), sid.parse::<uuid::Uuid>()) else {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -731,6 +767,7 @@ async fn patch_profile_setting(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -744,6 +781,7 @@ async fn patch_profile_setting(
     let row = match am.update(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "profile setting update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -758,6 +796,7 @@ async fn patch_profile_setting(
     (StatusCode::OK, Json(setting_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(fields(sid = %sid))]
 async fn delete_profile_setting(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path((pid, sid)): axum::extract::Path<(String, String)>,
@@ -768,6 +807,7 @@ async fn delete_profile_setting(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let (Ok(puid), Ok(suid)) = (pid.parse::<uuid::Uuid>(), sid.parse::<uuid::Uuid>()) else {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -780,6 +820,7 @@ async fn delete_profile_setting(
         .await
         .unwrap_or(None);
     if profile.is_none() {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -792,6 +833,7 @@ async fn delete_profile_setting(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("profile setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -807,11 +849,14 @@ async fn delete_profile_setting(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "profile setting delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

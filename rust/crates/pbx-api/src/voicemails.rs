@@ -124,6 +124,7 @@ async fn vm_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_vm(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<VoicemailCreate>,
@@ -139,6 +140,7 @@ async fn create_vm(
             .into_response();
     }
     if payload.voicemail_password.trim().is_empty() {
+        tracing::warn!("vm create rejected: voicemail_password required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "voicemail_password required"})),
@@ -177,6 +179,7 @@ async fn create_vm(
         updated_at: Set(now),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("vm insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -311,6 +314,7 @@ async fn get_vm(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_vm(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -323,6 +327,7 @@ async fn patch_vm(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = vm_or_404(db, domain, id).await else {
+        tracing::warn!("vm not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -407,14 +412,18 @@ async fn patch_vm(
             crate::fs_xml::invalidate_cache();
             (StatusCode::OK, Json(ser_vm(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "vm update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_vm(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -455,6 +464,7 @@ async fn delete_vm(
         let _ = gam.delete(db).await;
     }
     let Some(r) = vm_or_404(db, domain, id).await else {
+        tracing::warn!("vm not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -467,11 +477,14 @@ async fn delete_vm(
             crate::fs_xml::invalidate_cache();
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "vm delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -535,6 +548,7 @@ async fn list_messages(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_message(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -546,6 +560,7 @@ async fn create_message(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if vm_or_404(db, domain, id).await.is_none() {
+        tracing::warn!("message not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -603,11 +618,14 @@ async fn create_message(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "message insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -625,6 +643,7 @@ async fn msg_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload), fields(mid = %mid))]
 async fn patch_message(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -637,6 +656,7 @@ async fn patch_message(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = msg_or_404(db, domain, id, mid).await else {
+        tracing::warn!("message not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Message not found"})),
@@ -652,14 +672,18 @@ async fn patch_message(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_msg(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "message update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(mid = %mid))]
 async fn delete_message(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -670,6 +694,7 @@ async fn delete_message(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = msg_or_404(db, domain, id, mid).await else {
+        tracing::warn!("message not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Message not found"})),
@@ -679,11 +704,14 @@ async fn delete_message(
     let am: voicemail_messages::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "message delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -787,6 +815,7 @@ async fn list_options(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -798,6 +827,7 @@ async fn create_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if vm_or_404(db, domain, id).await.is_none() {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -840,14 +870,18 @@ async fn create_option(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(payload), fields(oid = %oid))]
 async fn patch_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, oid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -860,6 +894,7 @@ async fn patch_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = opt_or_404(db, domain, id, oid).await else {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Option not found"})),
@@ -879,14 +914,18 @@ async fn patch_option(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_opt(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(oid = %oid))]
 async fn delete_option(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, oid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -897,6 +936,7 @@ async fn delete_option(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = opt_or_404(db, domain, id, oid).await else {
+        tracing::warn!("option not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Option not found"})),
@@ -906,15 +946,19 @@ async fn delete_option(
     let am: voicemail_options::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "option delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
 // ---- greetings (nested create + standalone CRUD) ----
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn create_greeting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -933,6 +977,7 @@ async fn create_greeting(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if vm_or_404(db, domain, id).await.is_none() {
+        tracing::warn!("greeting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -954,6 +999,7 @@ async fn create_greeting(
         greeting_base64: Set(payload.greeting_base64.clone()),
     };
     if gam.insert(db).await.is_err() {
+        tracing::error!("greeting insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -1015,6 +1061,7 @@ async fn list_greetings(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_greeting_standalone(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -1028,6 +1075,7 @@ async fn create_greeting_standalone(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("greeting standalone create rejected: greeting_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "greeting_name required"})),
@@ -1059,6 +1107,7 @@ async fn create_greeting_standalone(
             match row {
                 Some(v) => vm_id = Some(v.voicemail_uuid),
                 None => {
+                    tracing::warn!("greeting standalone not found");
                     return (
                         StatusCode::NOT_FOUND,
                         Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -1069,6 +1118,7 @@ async fn create_greeting_standalone(
         }
     }
     let Some(vm_id) = vm_id else {
+        tracing::warn!("greeting standalone not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -1076,6 +1126,7 @@ async fn create_greeting_standalone(
             .into_response();
     };
     if vm_or_404(db, domain, vm_id).await.is_none() {
+        tracing::warn!("greeting standalone not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Voicemail not found"})),
@@ -1127,11 +1178,14 @@ async fn create_greeting_standalone(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "greeting standalone insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1166,6 +1220,7 @@ async fn get_greeting(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_greeting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -1178,6 +1233,7 @@ async fn patch_greeting(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = greeting_or_404(db, domain, id).await else {
+        tracing::warn!("greeting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Greeting not found"})),
@@ -1215,14 +1271,18 @@ async fn patch_greeting(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_greeting(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "greeting update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_greeting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -1233,6 +1293,7 @@ async fn delete_greeting(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = greeting_or_404(db, domain, id).await else {
+        tracing::warn!("greeting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Greeting not found"})),
@@ -1242,11 +1303,14 @@ async fn delete_greeting(
     let am: voicemail_greetings::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "greeting delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

@@ -48,6 +48,7 @@ fn propagate_conference() {
 }
 
 // ---- handlers: conference_controls ----
+#[tracing::instrument(skip(payload))]
 async fn create_ctrl(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -62,6 +63,7 @@ async fn create_ctrl(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("ctrl create rejected: control_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "control_name required"})),
@@ -91,11 +93,14 @@ async fn create_ctrl(
             propagate_conference();
             (StatusCode::CREATED, Json(ser_ctrl(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ctrl insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -145,6 +150,7 @@ async fn get_ctrl(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_ctrl(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -187,14 +193,18 @@ async fn patch_ctrl(
             propagate_conference();
             (StatusCode::OK, Json(ser_ctrl(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ctrl update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_ctrl(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -216,11 +226,14 @@ async fn delete_ctrl(
                     propagate_conference();
                     StatusCode::NO_CONTENT.into_response()
                 }
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-                )
-                    .into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "ctrl delete failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+                    )
+                        .into_response()
+                }
             }
         }
         _ => not_found("Conference control not found").into_response(),
@@ -228,6 +241,7 @@ async fn delete_ctrl(
 }
 
 // ---- handlers: conference_profiles ----
+#[tracing::instrument(skip(payload))]
 async fn create_prof(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -242,6 +256,7 @@ async fn create_prof(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("prof create rejected: profile_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "profile_name required"})),
@@ -271,11 +286,14 @@ async fn create_prof(
             propagate_conference();
             (StatusCode::CREATED, Json(ser_prof(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "prof insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -325,6 +343,7 @@ async fn get_prof(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_prof(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -367,14 +386,18 @@ async fn patch_prof(
             propagate_conference();
             (StatusCode::OK, Json(ser_prof(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "prof update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_prof(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -396,11 +419,14 @@ async fn delete_prof(
                     propagate_conference();
                     StatusCode::NO_CONTENT.into_response()
                 }
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-                )
-                    .into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "prof delete failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+                    )
+                        .into_response()
+                }
             }
         }
         _ => not_found("Conference profile not found").into_response(),
@@ -467,6 +493,7 @@ fn ser_ctrl_detail(r: &conference_control_details::Model) -> serde_json::Value {
     v
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_ctrl_detail(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -506,11 +533,14 @@ async fn create_ctrl_detail(
             propagate_conference();
             (StatusCode::CREATED, Json(ser_ctrl_detail(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ctrl detail insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -561,6 +591,7 @@ async fn get_ctrl_detail(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_ctrl_detail(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -608,14 +639,18 @@ async fn patch_ctrl_detail(
             propagate_conference();
             (StatusCode::OK, Json(ser_ctrl_detail(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ctrl detail update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_ctrl_detail(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -639,11 +674,14 @@ async fn delete_ctrl_detail(
             propagate_conference();
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "ctrl detail delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -661,6 +699,7 @@ fn ser_prof_param(r: &conference_profile_params::Model) -> serde_json::Value {
     v
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_prof_param(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -702,11 +741,14 @@ async fn create_prof_param(
             propagate_conference();
             (StatusCode::CREATED, Json(ser_prof_param(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "prof param insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -757,6 +799,7 @@ async fn get_prof_param(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_prof_param(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -806,14 +849,18 @@ async fn patch_prof_param(
             propagate_conference();
             (StatusCode::OK, Json(ser_prof_param(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "prof param update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_prof_param(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -837,10 +884,13 @@ async fn delete_prof_param(
             propagate_conference();
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "prof param delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }

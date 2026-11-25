@@ -94,6 +94,7 @@ async fn conf_or_404(
         .unwrap_or(None)
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_conf(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<ConferenceCreate>,
@@ -109,6 +110,7 @@ async fn create_conf(
             .into_response();
     }
     if !valid_extension(&payload.conference_extension) {
+        tracing::warn!("conf create rejected: conference_extension required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "conference_extension required"})),
@@ -141,6 +143,7 @@ async fn create_conf(
         updated_at: Set(now),
     };
     if am.insert(db).await.is_err() {
+        tracing::error!("conf insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": "insert failed"})),
@@ -173,6 +176,7 @@ async fn create_conf(
             if let Err(e) =
                 crate::ring_groups::sync_app_dialplan(db, Some(domain), dp_id, &spec).await
             {
+                tracing::error!(error = %e, "conf insert failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"detail": e})),
@@ -264,6 +268,7 @@ async fn get_conf(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_conf(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -276,6 +281,7 @@ async fn patch_conf(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let Some(r) = conf_or_404(db, domain, &id).await else {
+        tracing::warn!("conf not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference not found"})),
@@ -288,6 +294,7 @@ async fn patch_conf(
     }
     if let Some(v) = payload.get("conference_extension").and_then(|v| v.as_str()) {
         if !valid_extension(v) {
+            tracing::warn!("conf update rejected: conference_extension required");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "conference_extension required"})),
@@ -366,6 +373,7 @@ async fn patch_conf(
             if let Err(e) =
                 crate::ring_groups::sync_app_dialplan(db, Some(domain), dp_id, &spec).await
             {
+                tracing::error!(error = %e, "conf update failed");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"detail": e})),
@@ -385,14 +393,18 @@ async fn patch_conf(
             }
             (StatusCode::OK, Json(ser_conf(&r))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "conf update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_conf(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -413,6 +425,7 @@ async fn delete_conf(
         let _ = uam.delete(db).await;
     }
     let Some(r) = conf_or_404(db, domain, &id).await else {
+        tracing::warn!("conf not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference not found"})),
@@ -430,11 +443,14 @@ async fn delete_conf(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "conf delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -488,6 +504,7 @@ async fn list_users(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn add_user(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -499,6 +516,7 @@ async fn add_user(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     if conf_or_404(db, domain, &id).await.is_none() {
+        tracing::warn!("user not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Conference not found"})),
@@ -513,6 +531,7 @@ async fn add_user(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        tracing::warn!("user add rejected: user_uuid required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "user_uuid required"})),
@@ -539,11 +558,14 @@ async fn add_user(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "user insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 

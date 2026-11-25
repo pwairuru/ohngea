@@ -80,6 +80,7 @@ async fn create_user(
     }
     let username = sstr(&payload, &["username"]).unwrap_or_default();
     if username.is_empty() {
+        tracing::warn!("user create rejected: username required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "username required"})),
@@ -100,6 +101,7 @@ async fn create_user(
             match v.parse::<uuid::Uuid>() {
                 Ok(id) => id,
                 Err(_) => {
+                    tracing::warn!("user create rejected: domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID"})),
@@ -133,6 +135,7 @@ async fn create_user(
     let pw = sstr(&payload, &["password"]).unwrap_or_default();
     if let Some(pc) = sstr(&payload, &["password_confirm"]) {
         if !pw.is_empty() && pw != pc {
+            tracing::warn!("user create rejected: passwords do not match");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "passwords do not match"})),
@@ -332,6 +335,7 @@ async fn patch_user(
     let mut am: users::ActiveModel = r.into();
     if let Some(u) = sstr(&payload, &["username"]) {
         if u.trim().is_empty() {
+            tracing::warn!("user update rejected: username required");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "username required"})),
@@ -371,6 +375,7 @@ async fn patch_user(
     if let Some(pw) = sstr(&payload, &["password"]) {
         if let Some(pc) = sstr(&payload, &["password_confirm"]) {
             if pw != pc {
+                tracing::warn!("user update rejected: passwords do not match");
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({"detail": "passwords do not match"})),
@@ -402,6 +407,7 @@ async fn patch_user(
                 }
                 Ok(_) => {}
                 Err(_) => {
+                    tracing::warn!("user update rejected: domain_uuid must be a UUID");
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         Json(serde_json::json!({"detail": "domain_uuid must be a UUID"})),
@@ -762,6 +768,7 @@ async fn import_users(
             }
         }
     } else {
+        tracing::warn!("users import rejected: CSV content required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "CSV content required"})),

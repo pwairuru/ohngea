@@ -154,6 +154,7 @@ fn ser_user_log(r: &user_logs::Model) -> serde_json::Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_user_log(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -185,11 +186,14 @@ async fn create_user_log(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_user_log(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "user log insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -243,6 +247,7 @@ async fn get_user_log(
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_user_log(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -262,10 +267,13 @@ async fn delete_user_log(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("user log not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }

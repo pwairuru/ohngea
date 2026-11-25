@@ -31,6 +31,7 @@ fn propagate_vars() {
     crate::fs_xml::propagate_esl(&["reloadxml"]);
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_var(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<serde_json::Value>,
@@ -43,6 +44,7 @@ async fn create_var(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -96,6 +98,7 @@ async fn create_var(
     let row = match am.insert(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "var insert failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -172,6 +175,7 @@ async fn get_var(
     }
 }
 
+#[tracing::instrument(skip(patch), fields(id = %id))]
 async fn patch_var(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -184,6 +188,7 @@ async fn patch_var(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -193,6 +198,7 @@ async fn patch_var(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("var not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -206,6 +212,7 @@ async fn patch_var(
         .await
         .unwrap_or(None);
     let Some(r) = row else {
+        tracing::warn!("var not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -222,6 +229,7 @@ async fn patch_var(
     let row = match am.update(&txn).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!(error = %e, "var update failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("update failed: {e}")})),
@@ -234,6 +242,7 @@ async fn patch_var(
     (StatusCode::OK, Json(var_to_json(&row))).into_response()
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_var(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -245,6 +254,7 @@ async fn delete_var(
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(e) => {
+            tracing::error!(error = %e, "tenant txn failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"detail": format!("txn failed: {e}")})),
@@ -254,6 +264,7 @@ async fn delete_var(
     };
     let domain_id = crate::routing_db::domain(&claims);
     let Ok(uid) = id.parse::<uuid::Uuid>() else {
+        tracing::warn!("var not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -271,11 +282,14 @@ async fn delete_var(
             propagate_vars();
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        _ => {
+            tracing::warn!("var not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 

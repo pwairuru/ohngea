@@ -362,6 +362,7 @@ async fn import_domain(claims: &pbx_core::auth::Claims, text: &str) -> uuid::Uui
     crate::routing_db::domain(claims)
 }
 
+#[tracing::instrument(skip(headers, body))]
 async fn import_cdr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     headers: HeaderMap,
@@ -578,6 +579,7 @@ async fn list_cdr(
     Json(serde_json::json!({"data": data, "total": total})).into_response()
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_cdr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<CdrJson>,
@@ -952,6 +954,7 @@ struct ArchiveReq {
 /// POST /api/v1/cdr/archive — move old rows to `cdr_archive` then delete
 /// (PHP `xml_cdr_archive.php` parity, date-based). Permission: `cdr_add`
 /// (write op). Tenant-scoped; returns `{archived: N}`.
+#[tracing::instrument(skip(payload))]
 async fn archive_cdr(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<ArchiveReq>,

@@ -35,6 +35,7 @@ fn valid_name(n: &str) -> bool {
 }
 
 // ---- handlers ----
+#[tracing::instrument(skip(payload))]
 async fn create_group(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<GroupCreate>,
@@ -65,6 +66,7 @@ async fn create_group(
         updated_at: Set(now),
     };
     if let Err(e) = am.insert(db).await {
+        tracing::error!(error = %e, "group insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
@@ -197,6 +199,7 @@ async fn get_group(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn assign_member(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -209,6 +212,7 @@ async fn assign_member(
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let g = groups::Entity::find_by_id(id).one(db).await.unwrap_or(None);
     let Some(g) = g else {
+        tracing::warn!("member not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "group not found"})),
@@ -216,6 +220,7 @@ async fn assign_member(
             .into_response();
     };
     if g.domain_id.is_some() && g.domain_id != Some(domain) {
+        tracing::warn!("member not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "group not found"})),
@@ -229,6 +234,7 @@ async fn assign_member(
         .await
         .unwrap_or(None);
     if u.is_none() {
+        tracing::warn!("member not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "user not found"})),
@@ -309,6 +315,7 @@ fn bulk_uuid(v: &serde_json::Value) -> Option<uuid::Uuid> {
     }
 }
 
+#[tracing::instrument(skip(payload))]
 async fn bulk_groups(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<BulkRequest>,
@@ -410,6 +417,7 @@ async fn copy_group_inner(
     Ok(nid)
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn copy_group(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -437,11 +445,14 @@ async fn copy_group(
                     })),
                 )
                     .into_response(),
-                None => (
-                    StatusCode::CREATED,
-                    Json(serde_json::json!({"group_uuid": nid})),
-                )
-                    .into_response(),
+                None => {
+                    tracing::warn!("group not found");
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({"group_uuid": nid})),
+                    )
+                        .into_response()
+                }
             }
         }
         Err(_) => (
@@ -452,6 +463,7 @@ async fn copy_group(
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn toggle_group(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -463,6 +475,7 @@ async fn toggle_group(
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let row = groups::Entity::find_by_id(id).one(db).await.unwrap_or(None);
     let Some(g) = row else {
+        tracing::warn!("group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
@@ -470,6 +483,7 @@ async fn toggle_group(
             .into_response();
     };
     if g.domain_id.is_some() && g.domain_id != Some(domain) {
+        tracing::warn!("group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
@@ -490,11 +504,14 @@ async fn toggle_group(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("{e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "group operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("{e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -548,6 +565,7 @@ async fn list_group_users(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn add_group_user(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -561,6 +579,7 @@ async fn add_group_user(
         .and_then(|u| u.as_str())
         .and_then(|s| s.parse::<uuid::Uuid>().ok());
     let Some(uid) = user_uuid else {
+        tracing::warn!("group user add rejected: user_uuid required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "user_uuid required"})),
@@ -571,6 +590,7 @@ async fn add_group_user(
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let g = groups::Entity::find_by_id(id).one(db).await.unwrap_or(None);
     if g.is_none() {
+        tracing::warn!("group user not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
@@ -583,6 +603,7 @@ async fn add_group_user(
         .unwrap_or(None)
         .is_none()
     {
+        tracing::warn!("group user not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "User not found"})),
@@ -603,6 +624,7 @@ async fn add_group_user(
         .into_response()
 }
 
+#[tracing::instrument(fields(uid = %uid))]
 async fn remove_group_user(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((id, uid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
@@ -624,14 +646,18 @@ async fn remove_group_user(
             let _ = am.delete(db).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "not found"})),
-        )
-            .into_response(),
+        None => {
+            tracing::warn!("group user not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn remove_group_users_bulk(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -739,6 +765,7 @@ async fn list_group_permissions(
         .into_response()
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn put_group_permissions(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -756,6 +783,7 @@ async fn put_group_permissions(
         .unwrap_or(None)
         .is_none()
     {
+        tracing::warn!("group permissions not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
@@ -864,6 +892,7 @@ async fn group_scoped(
     Some(row)
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_group(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -875,6 +904,7 @@ async fn patch_group(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = group_scoped(db, domain, &id).await else {
+        tracing::warn!("group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -894,14 +924,18 @@ async fn patch_group(
             Json(serde_json::json!({"group_uuid": r.group_uuid, "name": r.name})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "group update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_group(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -912,6 +946,7 @@ async fn delete_group(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
     let Some(r) = group_scoped(db, domain, &id).await else {
+        tracing::warn!("group not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -921,10 +956,13 @@ async fn delete_group(
     let am: groups::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "group delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }

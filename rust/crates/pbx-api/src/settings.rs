@@ -95,6 +95,7 @@ fn ser(r: &default_settings::Model) -> serde_json::Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_default_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<DefaultSettingCreate>,
@@ -110,6 +111,7 @@ async fn create_default_setting(
             .into_response();
     };
     let Some(name) = pick(&payload.default_setting_name, &payload.name) else {
+        tracing::warn!("default setting create rejected: default_setting_name required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "default_setting_name required"})),
@@ -143,11 +145,14 @@ async fn create_default_setting(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "default setting insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -212,6 +217,7 @@ async fn get_default_setting(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_default_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -226,6 +232,7 @@ async fn patch_default_setting(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("default setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -292,14 +299,18 @@ async fn patch_default_setting(
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "default setting update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_default_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -313,6 +324,7 @@ async fn delete_default_setting(
         .await
         .unwrap_or(None)
     else {
+        tracing::warn!("default setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -322,11 +334,14 @@ async fn delete_default_setting(
     let am: default_settings::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "default setting delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -378,6 +393,7 @@ fn dser(r: &domain_settings::Model) -> serde_json::Value {
     })
 }
 
+#[tracing::instrument(skip(payload))]
 async fn create_domain_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<DomainSettingCreate>,
@@ -404,6 +420,7 @@ async fn create_domain_setting(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let (Some(category), Some(key)) = (category, key) else {
+        tracing::warn!("domain setting create rejected: category and name/key required");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "category and name/key required"})),
@@ -429,11 +446,14 @@ async fn create_domain_setting(
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(dser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "domain setting insert failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("insert failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -523,6 +543,7 @@ async fn get_domain_setting(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
 async fn patch_domain_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -539,6 +560,7 @@ async fn patch_domain_setting(
         .unwrap_or(None)
         .filter(|r| r.domain_id == domain_id)
     else {
+        tracing::warn!("domain setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -584,14 +606,18 @@ async fn patch_domain_setting(
     }
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(dser(&r))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("update failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "domain setting update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
+#[tracing::instrument(fields(id = %id))]
 async fn delete_domain_setting(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
@@ -607,6 +633,7 @@ async fn delete_domain_setting(
         .unwrap_or(None)
         .filter(|r| r.domain_id == domain_id)
     else {
+        tracing::warn!("domain setting not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -616,11 +643,14 @@ async fn delete_domain_setting(
     let am: domain_settings::ActiveModel = row.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "domain setting delete failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("delete failed: {e}")})),
+            )
+                .into_response()
+        }
     }
 }
 
