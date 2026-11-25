@@ -21,21 +21,26 @@ fn init_for_tests_is_idempotent() {
 use axum::response::IntoResponse as _;
 use tower::ServiceExt as _;
 
-/// Capturing layer for the probe tests: records `(level, message)` of every
-/// event dispatched through the thread-local test subscriber.
+/// Capturing layer for the probe tests: records `(level, message, path)` of
+/// every event dispatched through the thread-local test subscriber.
+type ProbeEvent = (tracing::Level, String, Option<String>);
+
 #[derive(Clone, Default)]
 struct ProbeCapture {
-    events: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
+    events: std::sync::Arc<std::sync::Mutex<Vec<ProbeEvent>>>,
 }
 
 struct ProbeVisitor {
     message: Option<String>,
+    path: Option<String>,
 }
 
 impl tracing::field::Visit for ProbeVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             self.message = Some(format!("{value:?}"));
+        } else if field.name() == "path" {
+            self.path = Some(format!("{value:?}"));
         }
     }
 }
@@ -49,11 +54,15 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let mut visitor = ProbeVisitor { message: None };
+        let mut visitor = ProbeVisitor {
+            message: None,
+            path: None,
+        };
         event.record(&mut visitor);
         self.events.lock().unwrap().push((
             *event.metadata().level(),
             visitor.message.unwrap_or_default(),
+            visitor.path,
         ));
     }
 }
@@ -128,7 +137,7 @@ async fn inner_layer_403_carries_request_id_and_log_line() {
     assert!(
         events
             .iter()
-            .any(|(level, msg)| *level == tracing::Level::WARN && msg == "permission denied"),
+            .any(|(level, msg, _)| *level == tracing::Level::WARN && msg == "permission denied"),
         "expected WARN permission-denied event, got: {events:?}"
     );
 }
@@ -160,7 +169,7 @@ async fn server_error_emits_error_event() {
     assert!(
         events
             .iter()
-            .any(|(level, msg)| *level == tracing::Level::ERROR && msg == "request failed"),
+            .any(|(level, msg, _)| *level == tracing::Level::ERROR && msg == "request failed"),
         "expected ERROR request-failed event, got: {events:?}"
     );
 }
@@ -188,5 +197,46 @@ async fn query_string_never_logged_path_only() {
     // else raw path), so the test passes `None` + a query-bearing path.
     assert!(
         !pbx_api::logging::logged_path(None, "/api/v1/extensions?token=secret").contains("token")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn routed_template_logged_not_raw_id() {
+    // Through the full app: unauthenticated GET on a parameterized route is
+    // denied 401 by `require_tenant` without touching the DB, but routing
+    // has already matched, so the route-layer access log records the route
+    // TEMPLATE — never the raw id nor the query string. (Deliberately
+    // DB-free: the shared single-connection sqlite pool flakes under
+    // parallel load; the logged path is what is probed.)
+    use axum::http::StatusCode;
+    let app = pbx_api::test_app();
+    let capture = ProbeCapture::default();
+    let sub = probe_subscriber(capture.clone());
+    let _guard = tracing::subscriber::set_default(sub);
+    let res = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/v1/extensions/some-id?token=secret")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert!(res.headers().contains_key("x-request-id"));
+    let events = capture.events.lock().unwrap();
+    let path = events
+        .iter()
+        .filter(|(level, msg, _)| *level == tracing::Level::INFO && msg == "request")
+        .filter_map(|(_, _, path)| path.clone())
+        .next();
+    assert_eq!(
+        path.as_deref(),
+        Some("/api/v1/extensions/{id}"),
+        "expected route template in access log, got: {events:?}"
+    );
+    assert!(
+        !path.unwrap_or_default().contains("token"),
+        "query string must never reach the log"
     );
 }

@@ -41,10 +41,9 @@ pub fn invalidate_prefix(prefix: &str) {
     }
 }
 
-/// Best-effort FreeSWITCH propagation with LOUD failures: every command runs
-/// over real ESL (`try_api`, never the mock fallback); an unreachable switch
-/// is logged to stderr so failures are never silently masked. DB writes
-/// already succeeded — callers do not fail the HTTP request on ESL errors.
+/// Best-effort propagation over real ESL (`try_api`, never the mock
+/// fallback); failures emit `tracing::warn!` with the redacted command.
+/// DB writes already succeeded — callers never fail HTTP on ESL errors.
 pub fn propagate_esl(commands: &[&str]) {
     let esl = pbx_fs::esl::RealEs::from_env();
     for cmd in commands {

@@ -71,13 +71,39 @@ pub use voicemails::build_voicemail_directory_xml;
 /// This constant documents the contract and is asserted by tests.
 pub const MAX_HEADER_BYTES: usize = 16384;
 
-/// Outermost request-log middleware (must stay the LAST `.layer()` in
-/// [`build_app`]): take-or-make `x-request-id` (UUIDv7), run inner
-/// layers/handlers, then log `method`/`path`/`status`/`latency_ms`/
+/// Outer request-id layer (must stay the LAST `.layer()` in
+/// [`build_app`]): take-or-make `x-request-id` (UUIDv7), stash it on the
+/// request headers for the inner logging layer, run inner layers/handlers,
+/// then echo the id back on the response — including on inner short-circuits
+/// (e.g. plugin-gate 403s) and unmatched paths, which never reach the
+/// route-scoped logging layer below.
+pub async fn request_id_middleware(
+    mut req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    if let Ok(value) = request_id.parse::<axum::http::HeaderValue>() {
+        req.headers_mut().insert("x-request-id", value.clone());
+        let mut res = next.run(req).await;
+        res.headers_mut().insert("x-request-id", value);
+        return res;
+    }
+    next.run(req).await
+}
+
+/// Inner access-log layer (wired via `route_layer`, so it runs post-routing
+/// with `MatchedPath` populated): log `method`/`path`/`status`/`latency_ms`/
 /// `request_id` (`error!` on 5xx, `info!` otherwise) and echo the id back on
-/// the response. The logged path comes from `MatchedPath` when routing has
-/// matched, else `uri.path()` — never the query string (see
-/// [`logging::logged_path`]).
+/// the response. The logged path comes from `MatchedPath`, else `uri.path()`
+/// — never the query string (see [`logging::logged_path`]). Unmatched paths
+/// and pre-routing short-circuits skip this layer (no access line) but still
+/// get the echoed id from [`request_id_middleware`].
 pub async fn request_log_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
@@ -429,11 +455,15 @@ pub fn build_app() -> axum::Router {
         .layer(axum::middleware::from_fn(plugins::plugin_gate))
         .layer(axum::middleware::from_fn(pagination_fallback_middleware))
         .layer(axum::middleware::from_fn(accept_compat_middleware))
-        // Request log is added LAST: axum `Router::layer` wraps each route
+        // Access log runs as a route layer (post-routing, so `MatchedPath`
+        // templates are captured); the request-id echo stays outermost so
+        // inner short-circuits (e.g. plugin-gate 403s) and unmatched paths
+        // still carry `x-request-id` (without an access line).
+        .route_layer(axum::middleware::from_fn(request_log_middleware))
+        // Request id is added LAST: axum `Router::layer` wraps each route
         // (`Route::layer` = `layer.layer(self)`), so the last call is the
-        // outermost. This keeps `x-request-id` + access logs on inner
-        // short-circuits (e.g. plugin-gate 403s).
-        .layer(axum::middleware::from_fn(request_log_middleware))
+        // outermost.
+        .layer(axum::middleware::from_fn(request_id_middleware))
 }
 
 pub fn test_app() -> axum::Router {
