@@ -7,18 +7,12 @@ use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, J
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, Set,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 // ---- models ----
 use pbx_db::entities::{fax_files, fax_logs, fax_queue, fax_users, faxes};
 
 // ---- schemas ----
-#[derive(Debug, Deserialize)]
-struct FaxQueueSubmit {
-    fax_extension: String,
-    destination: String,
-}
-
 #[derive(Debug, Serialize)]
 struct FaxQueueOut {
     fax_queue_uuid: String,
@@ -612,7 +606,6 @@ async fn upload_file(
         )
             .into_response();
     }
-    let now = crate::routing_db::now();
     let fid = crate::routing_db::new_uuid();
     let am = fax_files::ActiveModel {
         fax_file_uuid: Set(fid.clone()),

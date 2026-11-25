@@ -291,6 +291,8 @@ fn cc_non_empty(o: Option<&str>) -> Option<&str> {
     o.filter(|s| !s.trim().is_empty())
 }
 
+// Spec-builder bundle: 15 related dialplan fields; a params struct is churn with no behavior gain.
+#[allow(clippy::too_many_arguments)]
 fn cc_spec(
     queue_name: &str,
     queue_extension: &str,

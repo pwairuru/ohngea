@@ -182,9 +182,9 @@ fn row_to_gateway(r: &pbx_db::entities::gateways::Model) -> Gateway {
 
 /// FreeSWITCH propagation after gateway writes: per-key cache invalidate
 /// + `reloadxml` + `sofia profile {profile} rescan` over real ESL.
-/// Deletes additionally `killgw` the removed gateway (lowercase uuid, the
-/// FS-side gateway name). ESL failures are LOUD (stderr), never a silent
-/// mock fallback; the DB write already succeeded so HTTP still succeeds.
+///   Deletes additionally `killgw` the removed gateway (lowercase uuid, the
+///   FS-side gateway name). ESL failures are LOUD (stderr), never a silent
+///   mock fallback; the DB write already succeeded so HTTP still succeeds.
 fn propagate_gateway(profile: &str, kill: Option<&str>) {
     crate::fs_xml::invalidate_key("configuration:sofia.conf");
     let mut cmds = vec![

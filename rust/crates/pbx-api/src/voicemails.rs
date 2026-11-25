@@ -63,8 +63,6 @@ struct GreetingCreate {
     #[serde(default)]
     greeting_text: Option<String>,
     #[serde(default)]
-    greeting_id: Option<String>,
-    #[serde(default)]
     greeting_voice: Option<String>,
     #[serde(default)]
     greeting_message: Option<String>,
@@ -152,7 +150,7 @@ async fn create_vm(
     let id = uuid::Uuid::now_v7();
     let now = crate::routing_db::now();
     let am = voicemails::ActiveModel {
-        voicemail_uuid: Set(id.clone()),
+        voicemail_uuid: Set(id),
         domain_id: Set(Some(domain)),
         voicemail_id: Set(payload.voicemail_id.trim().to_owned()),
         voicemail_password: Set(payload.voicemail_password),
@@ -434,7 +432,7 @@ async fn delete_vm(
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     for m in voicemail_messages::Entity::find()
-        .filter(voicemail_messages::Column::VoicemailUuid.eq(id.clone()))
+        .filter(voicemail_messages::Column::VoicemailUuid.eq(id))
         .filter(voicemail_messages::Column::DomainId.eq(domain))
         .all(db)
         .await
@@ -444,7 +442,7 @@ async fn delete_vm(
         let _ = mam.delete(db).await;
     }
     for o in voicemail_options::Entity::find()
-        .filter(voicemail_options::Column::VoicemailUuid.eq(id.clone()))
+        .filter(voicemail_options::Column::VoicemailUuid.eq(id))
         .filter(voicemail_options::Column::DomainId.eq(domain))
         .all(db)
         .await
@@ -454,7 +452,7 @@ async fn delete_vm(
         let _ = oam.delete(db).await;
     }
     for g in voicemail_greetings::Entity::find()
-        .filter(voicemail_greetings::Column::VoicemailUuid.eq(id.clone()))
+        .filter(voicemail_greetings::Column::VoicemailUuid.eq(id))
         .filter(voicemail_greetings::Column::DomainId.eq(domain))
         .all(db)
         .await
@@ -527,7 +525,7 @@ async fn list_messages(
     let (per_page, _) = pq.normalized();
     let page = pq.page.max(1);
     let paginator = voicemail_messages::Entity::find()
-        .filter(voicemail_messages::Column::VoicemailUuid.eq(id.clone()))
+        .filter(voicemail_messages::Column::VoicemailUuid.eq(id))
         .filter(voicemail_messages::Column::DomainId.eq(domain))
         .paginate(db, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
@@ -569,9 +567,9 @@ async fn create_message(
     }
     let mid = uuid::Uuid::now_v7();
     let am = voicemail_messages::ActiveModel {
-        voicemail_message_uuid: Set(mid.clone()),
+        voicemail_message_uuid: Set(mid),
         domain_id: Set(domain),
-        voicemail_uuid: Set(id.clone()),
+        voicemail_uuid: Set(id),
         file_name: Set(payload
             .get("file_name")
             .and_then(|v| v.as_str())
@@ -794,7 +792,7 @@ async fn list_options(
     let (per_page, _) = pq.normalized();
     let page = pq.page.max(1);
     let paginator = voicemail_options::Entity::find()
-        .filter(voicemail_options::Column::VoicemailUuid.eq(id.clone()))
+        .filter(voicemail_options::Column::VoicemailUuid.eq(id))
         .filter(voicemail_options::Column::DomainId.eq(domain))
         .paginate(db, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
@@ -837,9 +835,9 @@ async fn create_option(
     let now = crate::routing_db::now();
     let oid = uuid::Uuid::now_v7();
     let am = voicemail_options::ActiveModel {
-        voicemail_option_uuid: Set(oid.clone()),
+        voicemail_option_uuid: Set(oid),
         domain_id: Set(domain),
-        voicemail_uuid: Set(id.clone()),
+        voicemail_uuid: Set(id),
         digits: Set(payload
             .get("digits")
             .and_then(|v| v.as_str())
@@ -986,9 +984,9 @@ async fn create_greeting(
     }
     let gid = uuid::Uuid::now_v7();
     let gam = voicemail_greetings::ActiveModel {
-        voicemail_greeting_uuid: Set(gid.clone()),
+        voicemail_greeting_uuid: Set(gid),
         domain_id: Set(domain),
-        voicemail_uuid: Set(id.clone()),
+        voicemail_uuid: Set(id),
         greeting_name: Set(payload.greeting_name.clone()),
         greeting_text: Set(payload.greeting_text.clone()),
         greeting_id: Set(None),
@@ -1135,9 +1133,9 @@ async fn create_greeting_standalone(
     }
     let gid = uuid::Uuid::now_v7();
     let gam = voicemail_greetings::ActiveModel {
-        voicemail_greeting_uuid: Set(gid.clone()),
+        voicemail_greeting_uuid: Set(gid),
         domain_id: Set(domain),
-        voicemail_uuid: Set(vm_id.clone()),
+        voicemail_uuid: Set(vm_id),
         greeting_name: Set(name.to_owned()),
         greeting_text: Set(payload
             .get("greeting_text")

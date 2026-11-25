@@ -79,6 +79,8 @@ pub(crate) const TC_APP_UUID: &str = "4b821450-926b-175a-af93-a03c441818b1";
 /// name/number/order/context/enabled/description + destination condition,
 /// timezone action, provided details, true/false transfers). Returns the
 /// dialplan uuid; `existing` reuses the linked row on update.
+// Backing-row bundle: 13 dialplan columns; a params struct is churn with no behavior gain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_tc_dialplan(
     db: &sea_orm::DatabaseConnection,
     domain_id: Option<uuid::Uuid>,

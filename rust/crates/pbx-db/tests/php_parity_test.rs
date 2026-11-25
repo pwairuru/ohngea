@@ -2,7 +2,7 @@
 //! Ground truth: fusionpbx/app/* (PHP), NOT python.
 
 use pbx_db::entities::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 
 async fn mem_db() -> sea_orm::DatabaseConnection {
     let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
@@ -72,7 +72,7 @@ async fn voicemail_full_php_fields_roundtrip() {
     let id = uuid::Uuid::now_v7();
     let now = chrono::Utc::now();
     voicemails::Entity::insert(voicemails::ActiveModel {
-        voicemail_uuid: Set(id.clone()),
+        voicemail_uuid: Set(id),
         domain_id: Set(Some(domain)),
         voicemail_id: Set("1001".to_owned()),
         voicemail_password: Set("1234".to_owned()),

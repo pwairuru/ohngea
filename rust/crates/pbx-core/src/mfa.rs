@@ -44,7 +44,7 @@ fn sha1(msg: &[u8]) -> [u8; 20] {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for i in 0..80 {
+        for (i, &word) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
                 20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
@@ -56,7 +56,7 @@ fn sha1(msg: &[u8]) -> [u8; 20] {
                 .wrapping_add(f)
                 .wrapping_add(e)
                 .wrapping_add(k)
-                .wrapping_add(w[i]);
+                .wrapping_add(word);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -140,55 +140,6 @@ pub(crate) fn base32_decode(s: &str) -> Result<Vec<u8>, String> {
     }
     if out.is_empty() {
         return Err("empty secret".to_string());
-    }
-    Ok(out)
-}
-
-// ---- base64url (for reset tokens) ----
-
-const B64U_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-pub(crate) fn base64url_encode(raw: &[u8]) -> String {
-    let mut out = String::new();
-    let mut bits: u32 = 0;
-    let mut nbits = 0;
-    for &b in raw {
-        bits = (bits << 8) | b as u32;
-        nbits += 8;
-        while nbits >= 6 {
-            nbits -= 6;
-            out.push(B64U_ALPHABET[((bits >> nbits) & 63) as usize] as char);
-        }
-    }
-    if nbits > 0 {
-        out.push(B64U_ALPHABET[((bits << (6 - nbits)) & 63) as usize] as char);
-    }
-    out
-}
-
-pub(crate) fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::new();
-    let mut bits: u32 = 0;
-    let mut nbits = 0;
-    for c in s.bytes() {
-        let v = val(c).ok_or_else(|| "invalid base64url".to_string())?;
-        bits = (bits << 6) | v as u32;
-        nbits += 6;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push(((bits >> nbits) & 0xFF) as u8);
-        }
     }
     Ok(out)
 }

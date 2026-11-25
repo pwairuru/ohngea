@@ -580,7 +580,6 @@ async fn delete_ivr(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::error!(error = %e, "ivr delete failed");
             (

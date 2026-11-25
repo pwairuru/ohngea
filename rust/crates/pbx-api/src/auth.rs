@@ -320,14 +320,12 @@ async fn resolve_domain_id(db: &sea_orm::DatabaseConnection, domain: &str) -> Op
         }
         return None;
     }
-    if let Ok(row) = pbx_db::entities::domains::Entity::find()
+    if let Ok(Some(r)) = pbx_db::entities::domains::Entity::find()
         .filter(pbx_db::entities::domains::Column::DomainName.eq(t.to_owned()))
         .one(db)
         .await
     {
-        if let Some(r) = row {
-            return Some(r.domain_id);
-        }
+        return Some(r.domain_id);
     }
     // Legacy opaque test scope ("default"): deterministic UUIDv5 mapping
     // (routing_db::domain parity) so stub logins keep working pre-bootstrap.
@@ -671,7 +669,7 @@ async fn logout_handler(headers: HeaderMap) -> impl IntoResponse {
         if let Ok(claims) = pbx_core::auth::decode_test_token(&token) {
             if let Some(jti) = claims.jti.clone() {
                 if let Ok(uid) = jti.parse::<uuid::Uuid>() {
-                    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+                    use sea_orm::EntityTrait;
                     let db = crate::routing_db::conn().await;
                     if let Ok(txn) = crate::routing_db::tenant_txn(db, &claims).await {
                         if let Some(r) = pbx_db::entities::refresh_tokens::Entity::find_by_id(uid)
@@ -1070,7 +1068,6 @@ pub fn auth_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use axum::{
         body::Body,
         http::{Request, StatusCode},

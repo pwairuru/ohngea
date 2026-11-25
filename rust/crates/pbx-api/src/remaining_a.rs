@@ -475,7 +475,6 @@ async fn create_broadcast(
         broadcast_enabled: Set(b(&payload, &["broadcast_enabled", "enabled"], true)),
         created_at: Set(now),
         updated_at: Set(now),
-        ..Default::default()
     };
     match am.insert(db).await {
         Ok(r) => (StatusCode::CREATED, Json(ser_broadcast(&r))).into_response(),

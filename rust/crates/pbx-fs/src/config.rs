@@ -191,7 +191,8 @@ pub fn build_vars_xml(vars: &[VarInput], hostname: &str) -> String {
                 && v.category != "Provision"
                 && v.hostname
                     .as_deref()
-                    .is_none_or(|h| h.is_empty() || h == hostname)
+                    .map(|h| h.is_empty() || h == hostname)
+                    .unwrap_or(true)
         })
         .collect();
     rows.sort_by(|a, b| {

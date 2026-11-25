@@ -575,6 +575,8 @@ async fn add_user(
 // Shared row/detail helpers in `crate::ring_groups`; only the spec
 // builder + CRUD hooks live here.
 
+// Spec-builder bundle: 11 related dialplan fields; a params struct is churn with no behavior gain.
+#[allow(clippy::too_many_arguments)]
 fn conf_spec(
     name: &str,
     extension: &str,

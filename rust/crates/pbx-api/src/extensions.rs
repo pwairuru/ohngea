@@ -902,30 +902,6 @@ async fn list_extensions(
         .into_response()
 }
 
-/// Lookup used by the FS XML directory handler (SeaORM backed).
-/// Tenant-scoped: resolves `domain` to its `domain_id` via the `domains`
-/// table, then matches extension-or-alias within that tenant only.
-/// Unknown domains or foreign-tenant users yield None (no cross-serve).
-pub async fn find_extension(user: &str, domain: &str) -> Option<Extension> {
-    let db = crate::routing_db::conn().await;
-    let dom = pbx_db::entities::domains::Entity::find()
-        .filter(pbx_db::entities::domains::Column::DomainName.eq(domain.to_owned()))
-        .one(db)
-        .await
-        .unwrap_or(None)?;
-    let row = pbx_db::entities::extensions::Entity::find()
-        .filter(pbx_db::entities::extensions::Column::DomainId.eq(dom.domain_id))
-        .filter(
-            sea_orm::Condition::any()
-                .add(ExtCol::Extension.eq(user.to_owned()))
-                .add(ExtCol::NumberAlias.eq(user.to_owned())),
-        )
-        .one(db)
-        .await
-        .unwrap_or(None)?;
-    Some(row_to_extension(&row, domain))
-}
-
 /// Field appliers for PATCH (parity with Python `setattr` loop over table
 /// columns minus keys). `null` clears an optional; absent leaves untouched.
 fn apply_opt_str(slot: &mut sea_orm::ActiveValue<Option<String>>, v: &serde_json::Value) {

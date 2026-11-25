@@ -307,7 +307,7 @@ pub async fn seed_dialplans(
         }
         let now = Utc::now();
         let dialplan_uuid = Uuid::now_v7();
-        let r = dialplans::Entity::insert(dialplans::ActiveModel {
+        dialplans::Entity::insert(dialplans::ActiveModel {
             dialplan_uuid: Set(dialplan_uuid),
             name: Set(s.name.to_owned()),
             context: Set(domain_name.to_owned()),
@@ -383,7 +383,7 @@ pub async fn seed_sip_profiles(db: &DatabaseConnection, domain_id: Uuid) -> Resu
         }
         let now = Utc::now();
         let sip_profile_uuid = Uuid::now_v7();
-        let r = sip_profiles::Entity::insert(sip_profiles::ActiveModel {
+        sip_profiles::Entity::insert(sip_profiles::ActiveModel {
             sip_profile_uuid: Set(sip_profile_uuid),
             name: Set(p.name.to_owned()),
             enabled: Set(p.enabled),

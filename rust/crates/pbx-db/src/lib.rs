@@ -715,7 +715,6 @@ const DDL_VOICEMAIL_OPTIONS: &str = "CREATE TABLE IF NOT EXISTS voicemail_option
   updated_at TEXT NOT NULL
 )";
 
-const DDL_MISSING_TABLES: &str = "";
 const DDL_CONFERENCE_ROOM_USERS: &str = "CREATE TABLE IF NOT EXISTS conference_room_users (
   conference_room_user_uuid TEXT PRIMARY KEY,
   domain_id TEXT NOT NULL,

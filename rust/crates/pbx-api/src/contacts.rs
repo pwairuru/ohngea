@@ -16,16 +16,6 @@ use pbx_db::entities::{
 };
 
 // ---- schemas ----
-#[derive(Debug, serde::Deserialize)]
-struct ContactCreate {
-    name: String,
-    number: String,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    organization: Option<String>,
-}
-
 fn sstr(p: &serde_json::Value, keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Some(v) = p.get(*k) {
@@ -63,18 +53,6 @@ fn ser_contact(r: &contacts::Model) -> serde_json::Value {
         "contact_time_zone": r.contact_time_zone,
         "contact_note": r.contact_note,
     })
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct ContactPatch {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    number: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    organization: Option<String>,
 }
 
 // ---- handlers ----

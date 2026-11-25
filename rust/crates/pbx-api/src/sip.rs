@@ -841,7 +841,7 @@ async fn delete_profile_setting(
             .into_response();
     };
     let am: pbx_db::entities::sip_profile_settings::ActiveModel = r.into();
-    let name = profile.and_then(|p| Some(p.name));
+    let name = profile.map(|p| p.name);
     match am.delete(db).await {
         Ok(_) => {
             if let Some(n) = name {

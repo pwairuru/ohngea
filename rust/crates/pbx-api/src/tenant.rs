@@ -150,7 +150,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8 & 0xff);
+            out.push((acc >> bits) as u8);
         }
     }
     Some(out)

@@ -11,26 +11,6 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryF
 // ---- models ----
 use pbx_db::entities::users;
 
-// ---- schemas ----
-#[derive(Debug, serde::Deserialize)]
-struct UserCreate {
-    username: String,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    password: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct UserPatch {
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-}
-
 // ---- handlers ----
 fn sstr(p: &serde_json::Value, keys: &[&str]) -> Option<String> {
     for k in keys {

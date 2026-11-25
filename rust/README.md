@@ -169,7 +169,40 @@ Env vars (12-factor; see root `.env.example` for local defaults):
 | `DATABASE_URL` | yes | `postgresql://user:pass@host:5432/db` (SeaORM). Legacy `postgresql+asyncpg://` also normalized. Unset → pid-keyed sqlite file in `TMPDIR` (dev/test only, seed wiped per process). Unknown scheme → fail fast, never silent sqlite fallback. |
 | `JWT_SECRET` | yes (release) | Strong random (≥32 bytes). Release binary exits(1) when missing, empty, `test-secret`, or `dev-secret-change`. Debug falls back to `test-secret` for `cargo test`/local boots. |
 | `FS_ESL_HOST/PORT/PASSWORD` | no | Defaults `127.0.0.1:8021` / `ClueCon`; mock fallback when unreachable. |
+| `LOG_LEVEL` | no | Base level `trace\|debug\|info\|warn\|error` (default `info`) for our crates; noisy deps (`sea_orm`, `hyper`, `tower_http`) stay at `warn`. Invalid value → stderr warn + default filter, boot continues. |
+| `LOG_FORMAT` | no | `json` or `pretty` (default `json` in release, `pretty` in debug). File and stdout sinks share the format. Invalid value → stderr warn + build default. |
+| `LOG_FILE` | no | Full file path (e.g. `/var/log/ohngea/pbx-api.log`); adds a daily-rotating file appender alongside stdout (`<stem>.YYYY-MM-DD`). Unwritable path → stderr warn + stdout only, boot continues. |
+| `RUST_LOG` | no | Full filter directive; wins over `LOG_LEVEL` when set. Invalid directive → stderr warn + `LOG_LEVEL`/default fallback. |
 | `API_PORT` / `FRONTEND_PORT` | no | Host-port mapping only (compose); container serves `:8000`. |
+
+## Logging runbook
+
+Owner: `pbx-api::logging` (`rust/crates/pbx-api/src/logging.rs`).
+Subscriber is installed first in `main` (before any other output; the
+release JWT gate `eprintln!` + `exit(1)` stays as-is) and `LogGuards` are
+held to end of `main` so non-blocking writers never drop lines.
+
+- Every response carries an echoed `x-request-id` (taken from the request
+  header or generated as UUIDv7). The outermost middleware logs one line
+  per request: `method`, path (route template, never the query string —
+  `GET /api/v1/extensions?token=secret` logs as `/api/v1/extensions`),
+  `status`, `latency_ms`, `request_id`; 5xx also emits an error event.
+- Redaction rule: never log passwords, tokens, hashes, or full
+  URLs/connection strings (only `database_kind`-style labels). ESL commands
+  are logged verb-only via `redact_esl()` (200-char cap, `password|passwd|
+  secret|token` values masked). `#[instrument]` on mutating handlers must
+  `skip` request bodies and DB connections.
+- Boot emits `tracing::info!(version, port, db = database_kind, mode,
+  "pbx-api boot")`.
+
+```bash
+LOG_LEVEL=debug cargo run -p pbx-api          # pretty lines on stdout (debug)
+LOG_FORMAT=json LOG_FILE=/var/log/ohngea/pbx-api.log ./target/release/pbx-api
+RUST_LOG=pbx_api=debug,sea_orm=warn ./target/release/pbx-api
+```
+
+- OTel hook: the `otel` cargo feature adds an opentelemetry layer slot to
+  the subscriber (off by default, zero cost when disabled).
 
 Migrate on boot: `main.rs::migrate_on_boot` → `routing_db::conn()` →
 Postgres `Migrator::up` (idempotent) or sqlite `create_schema`. Safe to

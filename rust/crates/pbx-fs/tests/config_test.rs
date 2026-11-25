@@ -125,9 +125,11 @@ fn gateway_register_transport_switch() {
         ("tls", "tls"),
         ("sctp", "sctp"),
     ] {
-        let mut g = GatewayInput::default();
-        g.gateway_uuid = "11111111-1111-1111-1111-111111111111".to_owned();
-        g.register_transport = Some(inp.to_owned());
+        let g = GatewayInput {
+            gateway_uuid: "11111111-1111-1111-1111-111111111111".to_owned(),
+            register_transport: Some(inp.to_owned()),
+            ..Default::default()
+        };
         let xml = build_gateway_xml(&g);
         assert!(
             xml.contains(&format!(
@@ -140,9 +142,11 @@ fn gateway_register_transport_switch() {
 
 #[test]
 fn gateway_omits_empty_params() {
-    let mut g = GatewayInput::default();
-    g.gateway_uuid = "22222222-2222-2222-2222-222222222222".to_owned();
-    g.register = false;
+    let g = GatewayInput {
+        gateway_uuid: "22222222-2222-2222-2222-222222222222".to_owned(),
+        register: false,
+        ..Default::default()
+    };
     let xml = build_gateway_xml(&g);
     for absent in [
         "username",
@@ -430,11 +434,13 @@ fn local_stream_directory_shape() {
 
 #[test]
 fn sofia_full_embeds_gateways_settings_domains_globals() {
-    let mut g = GatewayInput::default();
-    g.gateway_uuid = "33333333-3333-3333-3333-333333333333".to_owned();
-    g.username = Some("u".to_owned());
-    g.password = Some("p".to_owned());
-    g.register = true;
+    let g = GatewayInput {
+        gateway_uuid: "33333333-3333-3333-3333-333333333333".to_owned(),
+        username: Some("u".to_owned()),
+        password: Some("p".to_owned()),
+        register: true,
+        ..Default::default()
+    };
     let p = pbx_fs::sofia::SofiaProfileInput {
         name: "external".to_owned(),
         settings: vec![("auth-calls".to_owned(), "true".to_owned())],

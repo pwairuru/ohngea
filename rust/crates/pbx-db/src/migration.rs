@@ -2361,7 +2361,7 @@ impl MigrationTrait for M20260101_000001PgParity {
             }
         }
         for (i, ddl) in DDL_TABLES.iter().enumerate() {
-            conn.execute_unprepared(*ddl).await.map_err(|e| {
+            conn.execute_unprepared(ddl).await.map_err(|e| {
                 let head: String = ddl.chars().take(90).collect();
                 sea_orm::DbErr::Migration(format!("DDL #{i} failed [{head}...]: {e}"))
             })?;

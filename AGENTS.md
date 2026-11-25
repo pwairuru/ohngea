@@ -25,4 +25,4 @@ cd frontend && npx playwright test --headed
 - Axum handlers: collections return `{data, total, page, per_page}` + `X-Total-Count` / `Link` headers.
 - Auth failures → 401 (never 422); validation → 422 `{"detail"}`; duplicates → 409.
 - Secrets never in responses or logs (passwords masked, hashes never emitted).
-- Structured logging via `pbx-api::logging` (tracing). See `rust/README.md` runbook for `RUST_LOG` / `LOG_FILE`.
+- Structured logging via `pbx-api::logging` (tracing): `init` / `init_for_tests` + `default_filter` / `redact_esl` / `logged_path`. See `rust/README.md` runbook for `LOG_LEVEL` / `RUST_LOG` / `LOG_FORMAT` / `LOG_FILE`.

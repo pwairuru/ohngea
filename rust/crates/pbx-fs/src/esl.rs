@@ -177,9 +177,7 @@ fn find_json_string(haystack: &str, keys: &[&str]) -> Option<String> {
                     }
                 }
             } else if !val.starts_with('{') && !val.starts_with('[') {
-                let end = val
-                    .find(|c| c == ',' || c == '}' || c == ']' || c == '"' || c == ' ')
-                    .unwrap_or(val.len());
+                let end = val.find([',', '}', ']', '"', ' ']).unwrap_or(val.len());
                 let s = val[..end].trim();
                 if !s.is_empty() && s != "null" {
                     return Some(s.to_owned());

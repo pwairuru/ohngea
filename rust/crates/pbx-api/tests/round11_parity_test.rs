@@ -62,7 +62,7 @@ async fn contacts_phones_full_fields_roundtrip() {
     let res = app
         .clone()
         .oneshot(auth(
-            Request::post(&format!("/api/v1/contacts/{cid}/phones"))
+            Request::post(format!("/api/v1/contacts/{cid}/phones"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({

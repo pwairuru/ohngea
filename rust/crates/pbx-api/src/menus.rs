@@ -5,7 +5,7 @@
 //! no domain_id, so handlers are permission-gated without tenant scoping.
 
 use axum::{http::StatusCode, response::IntoResponse, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, Order, PaginatorTrait, QueryOrder, Set};
 use serde_json::Value;
 
 use pbx_core::auth::Claims;

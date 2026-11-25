@@ -12,11 +12,6 @@ fn deny(claims: &Claims, perm: &str) -> Option<(StatusCode, Json<Value>)> {
     crate::tenant::deny_if_missing(claims, perm)
 }
 
-// ---- generic helpers via macro ----
-macro_rules! crud {
-    ($entity:ty, $active:ty, $model:ty, $route:literal, $perm_view:literal, $perm_add:literal, $pk:ident, $build:expr, $ser:expr) => {};
-}
-
 // We implement each table explicitly for clarity and SeaORM type safety.
 
 #[allow(dead_code)]

@@ -311,7 +311,7 @@ async fn enriched_doc_for_row(
 /// details, grouped by context (PHP `dialplan_xml.php` parity). Falls back
 /// to the static skeleton when the DB has no rows.
 async fn dialplan_document_for_domain(claims_domain: &str, fallback_ctx: &str) -> String {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let mut domain_id = match claims_domain.parse::<uuid::Uuid>() {
         Ok(id) => id,
@@ -597,12 +597,10 @@ fn render_extension(
                     ext.push_str(&pending);
                     ext.push('\n');
                     pending.clear();
-                    cond_open = false;
                 } else if !pending.is_empty() {
                     ext.push_str(&pending);
                     ext.push_str("/>\n");
                     pending.clear();
-                    cond_open = false;
                 } else if !pending_attrs.is_empty() && !is_time_type(&d.detail_type) {
                     // Previous rows were time details; the new one is not:
                     // self-close the merged time condition (PHP keeps
@@ -612,7 +610,6 @@ fn render_extension(
                         pending_attrs, pending_break
                     ));
                     pending_attrs.clear();
-                    cond_open = false;
                 }
             }
             // PHP passes `break` through only when stored (never forced).
@@ -670,6 +667,9 @@ fn render_extension(
         }
         prev_group = d.dialplan_detail_group;
     }
+    // Trailing drain: `flush_pending!(false)` marks `cond_open = false`, but no
+    // read follows, so allow the dead writes from this expansion only.
+    #[allow(unused_assignments)]
     if cond_open {
         flush_pending!(false);
     }
@@ -972,7 +972,6 @@ async fn serve_callcenter_conf() -> String {
                     wrap_up_time: a.agent_wrap_up_time,
                     reject_delay_time: a.agent_reject_delay_time,
                     busy_delay_time: a.agent_busy_delay_time,
-                    ..Default::default()
                 },
                 domain_label(&names, &Some(a.domain_id)),
             )
@@ -1433,6 +1432,8 @@ mod dialplan_render_tests {
         }
     }
 
+    // Test helper mirroring the 9 dialplan_detail columns; bundling is churn with no behavior gain.
+    #[allow(clippy::too_many_arguments)]
     fn det(
         dp_uuid_s: &str,
         tag: &str,

@@ -98,7 +98,7 @@ async fn global_gateway_visibility_and_lifecycle() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "create global: {v}");
     assert!(
-        v.get("domain_id").map_or(true, |d| d.is_null()),
+        v.get("domain_id").map(|d| d.is_null()).unwrap_or(true),
         "global row has null domain: {v}"
     );
     let gid = v

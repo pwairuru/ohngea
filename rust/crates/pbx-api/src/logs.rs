@@ -12,7 +12,7 @@ use axum::{http::StatusCode, response::IntoResponse, Extension, Json, Router};
 use pbx_fs::esl::{
     is_connected_body, parse_sofia_status, strip_esl_body, truncate_head, EsClient, RealEs,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::collections::HashMap;
 
 async fn logs_list(

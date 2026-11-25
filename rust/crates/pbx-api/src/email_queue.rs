@@ -6,7 +6,7 @@
 //! Tenant-guarded; submit validates from/to; list envelope {data,total}.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 // ---- models ----
 use pbx_db::entities::{email_queue, email_templates};
@@ -60,14 +60,13 @@ pub fn render_email_template(kind: &str, ctx: &EmailTemplateCtx) -> (String, Str
             "Hello,\nThis is a notification for {{ caller_id_number }}.\n",
         ),
     };
-    let mut env = minijinja::Environment::new();
+    let env = minijinja::Environment::new();
     let subject = env
         .render_str(subj_tpl, ctx_as_value(ctx))
         .unwrap_or_else(|_| subj_tpl.to_owned());
     let body = env
         .render_str(body_tpl, ctx_as_value(ctx))
         .unwrap_or_else(|_| body_tpl.to_owned());
-    let _ = &mut env;
     (subject, body)
 }
 
@@ -89,7 +88,7 @@ fn ctx_as_value(ctx: &EmailTemplateCtx) -> serde_json::Value {
 /// Pure — unit-testable.
 pub fn render_password_reset_email(reset_link: &str, domain: &str) -> (String, String) {
     let subject = "Password Reset".to_owned();
-    let mut env = minijinja::Environment::new();
+    let env = minijinja::Environment::new();
     let tpl = "A password reset was just requested for the account associated with this email address.\n\n\
         If you submitted this request, click the link below to begin the password reset process. This link expires in 60 minutes.\n\n\
         {{ reset_link }}\n\n\
