@@ -592,15 +592,22 @@ fn render_extension(
             first_action = true;
         }
         if d.tag == "condition" || d.tag == "regex" {
+            // The `cond_open = false` writes below look dead to the lint
+            // (overwritten by `cond_open = true` at the end of this block),
+            // but they are restored verbatim from pre-logging code: keep them
+            // bit-identical rather than risk a render change.
+            #[allow(unused_assignments)]
             if cond_open {
                 if pending.ends_with('>') {
                     ext.push_str(&pending);
                     ext.push('\n');
                     pending.clear();
+                    cond_open = false;
                 } else if !pending.is_empty() {
                     ext.push_str(&pending);
                     ext.push_str("/>\n");
                     pending.clear();
+                    cond_open = false;
                 } else if !pending_attrs.is_empty() && !is_time_type(&d.detail_type) {
                     // Previous rows were time details; the new one is not:
                     // self-close the merged time condition (PHP keeps
@@ -610,6 +617,7 @@ fn render_extension(
                         pending_attrs, pending_break
                     ));
                     pending_attrs.clear();
+                    cond_open = false;
                 }
             }
             // PHP passes `break` through only when stored (never forced).
