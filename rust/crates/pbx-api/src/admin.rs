@@ -700,7 +700,7 @@ pub(crate) fn flow_spec(
         let mut feature = flow_regex_escape(code);
         // PHP allows dialing the feature code as `flow+<feature_code>`.
         if !feature.starts_with("flow+") {
-            feature = format!("(?:flow+)?{feature}");
+            feature = format!("(?:flow\\+)?{feature}");
         }
         xml.push_str(&format!(
             "\t<condition field=\"destination_number\" expression=\"^{feature}$\" break=\"on-true\">\n\t\t<action application=\"answer\" data=\"\"/>\n\t\t<action application=\"sleep\" data=\"200\"/>\n\t\t<action application=\"set\" data=\"feature_code=true\"/>\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n",
@@ -832,6 +832,12 @@ async fn create_call_flow(
             );
             if let Err(e) = sync_flow_dialplan(db, Some(domain), dp_id, &spec).await {
                 tracing::error!(error = %e, "call flow insert failed");
+                // Roll back the just-inserted row: without its dialplan
+                // mapping it would be an orphan invisible to FS.
+                if let Ok(Some(row)) = call_flows::Entity::find_by_id(flow_id).one(db).await {
+                    let am: call_flows::ActiveModel = row.into();
+                    let _ = am.delete(db).await;
+                }
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"detail": e})),

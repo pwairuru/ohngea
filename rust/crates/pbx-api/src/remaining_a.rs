@@ -1346,8 +1346,9 @@ async fn create_destination(
     let dp_id = s(&payload, &["dialplan_uuid"])
         .and_then(|v| v.parse::<uuid::Uuid>().ok())
         .unwrap_or_else(uuid::Uuid::now_v7);
+    let dest_id = crate::routing_db::new_uuid();
     let am = destinations::ActiveModel {
-        destination_uuid: Set(crate::routing_db::new_uuid()),
+        destination_uuid: Set(dest_id.clone()),
         domain_id: Set(domain),
         destination_type: Set(
             s(&payload, &["destination_type", "type"]).unwrap_or_else(|| "inbound".to_owned())
@@ -1440,6 +1441,12 @@ async fn create_destination(
             );
             if let Err(e) = sync_destination_dialplan(db, r.domain_id, dp_id, &spec).await {
                 tracing::error!(error = %e, "destination insert failed");
+                // Roll back the just-inserted row: without its dialplan
+                // mapping it would be an orphan invisible to FS.
+                if let Ok(Some(row)) = destinations::Entity::find_by_id(dest_id).one(db).await {
+                    let dam: destinations::ActiveModel = row.into();
+                    let _ = dam.delete(db).await;
+                }
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"detail": e})),
