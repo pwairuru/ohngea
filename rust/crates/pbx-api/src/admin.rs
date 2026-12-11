@@ -661,6 +661,107 @@ fn ser_call_flow(r: &call_flows::Model) -> Value {
     })
 }
 
+// ---- call_flow dialplan fan-out (PHP `call_flow_edit.php` parity) ----
+//
+// Mirrors `ring_groups::sync_app_dialplan`: every flow owns a linked
+// `dialplans` row (`app_uuid` b1b70f85…, order 333, dialplan_number =
+// extension) with the feature-code condition (when set) + the extension
+// condition, both running `lua call_flow.lua`. Delete removes the link.
+// Renderer (`fs_xml`) already serves `dialplans`+details rows, so no
+// renderer change is needed.
+pub(crate) const FLOW_APP_UUID: &str = "b1b70f85-6b42-429b-8c5a-60c8b02b7d14";
+
+/// PHP parity: `*`/`+` in the dialed extension are regex-escaped.
+fn flow_regex_escape(s: &str) -> String {
+    s.replace('*', "\\*").replace('+', "\\+")
+}
+
+// Backing-row bundle: 8 flow columns; a params struct is churn with no behavior gain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flow_spec(
+    name: &str,
+    extension: &str,
+    feature_code: Option<&str>,
+    flow_uuid: &str,
+    dialplan_uuid: &uuid::Uuid,
+    context: Option<String>,
+    enabled: bool,
+    description: Option<String>,
+) -> crate::ring_groups::AppDialplan {
+    use crate::ring_groups::{fanout_action, FanoutCondition};
+    let ext = flow_regex_escape(extension);
+    let mut xml = format!(
+        "<extension name=\"{}\" continue=\"\" uuid=\"{}\">\n",
+        crate::ring_groups::fanout_escape(name),
+        dialplan_uuid,
+    );
+    let mut conditions = Vec::new();
+    if let Some(code) = feature_code.filter(|c| !c.trim().is_empty()) {
+        let mut feature = flow_regex_escape(code);
+        // PHP allows dialing the feature code as `flow+<feature_code>`.
+        if !feature.starts_with("flow+") {
+            feature = format!("(?:flow+)?{feature}");
+        }
+        xml.push_str(&format!(
+            "\t<condition field=\"destination_number\" expression=\"^{feature}$\" break=\"on-true\">\n\t\t<action application=\"answer\" data=\"\"/>\n\t\t<action application=\"sleep\" data=\"200\"/>\n\t\t<action application=\"set\" data=\"feature_code=true\"/>\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n",
+        ));
+        conditions.push(FanoutCondition {
+            expression: format!("^{feature}$"),
+            break_attr: Some("on-true".to_owned()),
+            group: 0,
+            actions: vec![
+                fanout_action("answer", ""),
+                fanout_action("sleep", "200"),
+                fanout_action("set", "feature_code=true"),
+                fanout_action("set", &format!("call_flow_uuid={flow_uuid}")),
+                fanout_action("lua", "call_flow.lua"),
+            ],
+        });
+    }
+    xml.push_str(&format!(
+        "\t<condition field=\"destination_number\" expression=\"^{ext}$\">\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n</extension>\n",
+    ));
+    conditions.push(FanoutCondition {
+        expression: format!("^{ext}$"),
+        break_attr: None,
+        group: 1,
+        actions: vec![
+            fanout_action("set", &format!("call_flow_uuid={flow_uuid}")),
+            fanout_action("lua", "call_flow.lua"),
+        ],
+    });
+    crate::ring_groups::AppDialplan {
+        name: name.to_owned(),
+        number: extension.to_owned(),
+        context,
+        enabled,
+        description,
+        app_uuid: FLOW_APP_UUID,
+        order: 333,
+        xml,
+        conditions,
+    }
+}
+
+/// Upsert the linked flow `dialplans` row + invalidate + `reloadxml`.
+pub(crate) async fn sync_flow_dialplan(
+    db: &sea_orm::DatabaseConnection,
+    domain: Option<uuid::Uuid>,
+    id: uuid::Uuid,
+    spec: &crate::ring_groups::AppDialplan,
+) -> Result<(), String> {
+    crate::ring_groups::sync_app_dialplan(db, domain, id, spec).await
+}
+
+/// Delete the linked flow `dialplans` row + invalidate + `reloadxml`.
+pub(crate) async fn delete_flow_dialplan(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+    id: uuid::Uuid,
+) {
+    crate::ring_groups::delete_app_dialplan(db, domain, id).await;
+}
+
 #[tracing::instrument(skip(payload))]
 async fn create_call_flow(
     Extension(claims): Extension<Claims>,
@@ -683,16 +784,21 @@ async fn create_call_flow(
     let db = crate::routing_db::conn().await;
     let domain = tenant_domain(db, &claims).await;
     let now = crate::routing_db::now();
+    // PHP mints the dialplan row alongside the flow (`dialplan_uuid`
+    // passthrough when the client supplies one).
+    let dp_id = s(&payload, &["dialplan_uuid"])
+        .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        .unwrap_or_else(uuid::Uuid::now_v7);
+    let flow_id = uuid::Uuid::now_v7();
+    let context = s(&payload, &["call_flow_context"]).unwrap_or_else(|| "public".to_owned());
     let am = call_flows::ActiveModel {
-        call_flow_uuid: Set(uuid::Uuid::now_v7()),
+        call_flow_uuid: Set(flow_id),
         domain_id: Set(Some(domain)),
-        dialplan_uuid: Set(s(&payload, &["dialplan_uuid"]).and_then(|v| v.parse().ok())),
-        call_flow_name: Set(name),
-        call_flow_extension: Set(ext),
+        dialplan_uuid: Set(Some(dp_id)),
+        call_flow_name: Set(name.clone()),
+        call_flow_extension: Set(ext.clone()),
         call_flow_feature_code: Set(s(&payload, &["call_flow_feature_code"])),
-        call_flow_context: Set(
-            s(&payload, &["call_flow_context"]).unwrap_or_else(|| "public".to_owned())
-        ),
+        call_flow_context: Set(context.clone()),
         call_flow_status: Set(s(&payload, &["call_flow_status"])),
         call_flow_pin_number: Set(s(&payload, &["call_flow_pin_number"])),
         call_flow_label: Set(s(&payload, &["call_flow_label"])),
@@ -709,8 +815,31 @@ async fn create_call_flow(
         created_at: Set(now),
         updated_at: Set(now),
     };
+    let feature_code = s(&payload, &["call_flow_feature_code"]);
+    let description = s(&payload, &["call_flow_description", "description"]);
     match am.insert(db).await {
-        Ok(r) => (StatusCode::CREATED, Json(ser_call_flow(&r))).into_response(),
+        Ok(r) => {
+            // PHP `call_flow_edit.php`: linked dialplan row + lua glue.
+            let spec = flow_spec(
+                &r.call_flow_name,
+                &r.call_flow_extension,
+                feature_code.as_deref(),
+                &r.call_flow_uuid.to_string(),
+                &dp_id,
+                Some(context),
+                r.call_flow_enabled,
+                description,
+            );
+            if let Err(e) = sync_flow_dialplan(db, Some(domain), dp_id, &spec).await {
+                tracing::error!(error = %e, "call flow insert failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": e})),
+                )
+                    .into_response();
+            }
+            (StatusCode::CREATED, Json(ser_call_flow(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "call flow insert failed");
             (
@@ -821,7 +950,41 @@ async fn patch_call_flow(
     }
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
-        Ok(r) => (StatusCode::OK, Json(ser_call_flow(&r))).into_response(),
+        Ok(r) => {
+            // Refresh the linked dialplan (mint one for legacy rows).
+            let dp_id = r.dialplan_uuid.unwrap_or_else(uuid::Uuid::now_v7);
+            let spec = flow_spec(
+                &r.call_flow_name,
+                &r.call_flow_extension,
+                r.call_flow_feature_code.as_deref(),
+                &r.call_flow_uuid.to_string(),
+                &dp_id,
+                Some(r.call_flow_context.clone()),
+                r.call_flow_enabled,
+                r.call_flow_description.clone(),
+            );
+            if let Err(e) = sync_flow_dialplan(db, Some(domain), dp_id, &spec).await {
+                tracing::error!(error = %e, "call flow update failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": e})),
+                )
+                    .into_response();
+            }
+            // Persist the minted link for legacy rows that had none.
+            if r.dialplan_uuid.is_none() {
+                use sea_orm::{ActiveModelTrait, EntityTrait};
+                if let Ok(Some(row)) = call_flows::Entity::find_by_id(r.call_flow_uuid)
+                    .one(db)
+                    .await
+                {
+                    let mut fix: call_flows::ActiveModel = row.into();
+                    fix.dialplan_uuid = Set(Some(dp_id));
+                    let _ = fix.update(db).await;
+                }
+            }
+            (StatusCode::OK, Json(ser_call_flow(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "call flow update failed");
             (
@@ -849,8 +1012,12 @@ async fn delete_call_flow(
         .unwrap_or(None)
     {
         Some(r) if r.domain_id == Some(domain) => {
+            let dp_link = r.dialplan_uuid;
             let am: call_flows::ActiveModel = r.into();
             let _ = am.delete(db).await;
+            if let Some(dp) = dp_link {
+                delete_flow_dialplan(db, domain, dp).await;
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         _ => {

@@ -72,7 +72,7 @@ pub(crate) fn fanout_action_inline(application: &str, data: &str) -> FanoutActio
     }
 }
 
-fn fanout_escape(s: &str) -> String {
+pub(crate) fn fanout_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

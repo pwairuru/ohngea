@@ -1210,6 +1210,108 @@ fn ser_destination(r: &destinations::Model) -> Value {
     Value::Object(o)
 }
 
+// ---- destinations dialplan fan-out (PHP `destination_edit.php` parity) ----
+//
+// Mirrors `ring_groups::sync_app_dialplan`: every destination owns a linked
+// `dialplans` row (`app_uuid` inbound c03b422e… / local b5242951…, order =
+// `destination_order`, dialplan_number = area+number) with a single
+// `destination_number` condition running the destination app (or a `transfer`
+// fallback when no app is set). Caller-ID conditions / record / hold-music
+// extras from PHP are not mapped (documented simplification); the hunt
+// condition + routing action are. Delete removes the link.
+pub(crate) const DEST_INBOUND_APP_UUID: &str = "c03b422e-13a8-bd1b-e42b-b6b9b4d27ce4";
+pub(crate) const DEST_LOCAL_APP_UUID: &str = "b5242951-686f-448f-8b4e-5031ba0601a4";
+
+/// PHP parity: `*`/`+` in the dialed number are regex-escaped.
+fn dest_regex_escape(s: &str) -> String {
+    s.replace('*', "\\*").replace('+', "\\+")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn destination_spec(
+    name: &str,
+    number: &str,
+    expression: &str,
+    condition_field: Option<&str>,
+    context: Option<String>,
+    enabled: bool,
+    description: Option<String>,
+    dest_type: &str,
+    order: Option<i32>,
+    app: Option<&str>,
+    data: Option<&str>,
+    dialplan_uuid: &uuid::Uuid,
+) -> crate::ring_groups::AppDialplan {
+    let ctx = context
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| "public".to_owned());
+    let field = condition_field
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or("destination_number");
+    let (action, action_data) = match app.filter(|a| !a.trim().is_empty()) {
+        Some(a) => (a.to_owned(), data.unwrap_or("").to_owned()),
+        // No app configured: route the dialed number to itself (the hunt
+        // needle the live suite asserts: `^ext$` + `transfer`).
+        None => ("transfer".to_owned(), format!("{number} XML {ctx}")),
+    };
+    let xml = format!(
+        "<extension name=\"{}\" continue=\"false\" uuid=\"{}\">\n\t<condition field=\"{field}\" expression=\"{expression}\">\n\t\t<action application=\"{action}\" data=\"{}\"/>\n\t</condition>\n</extension>\n",
+        crate::ring_groups::fanout_escape(name),
+        dialplan_uuid,
+        crate::ring_groups::fanout_escape(&action_data),
+    );
+    crate::ring_groups::AppDialplan {
+        name: name.to_owned(),
+        number: number.to_owned(),
+        context: Some(ctx),
+        enabled,
+        description,
+        app_uuid: if dest_type == "local" {
+            DEST_LOCAL_APP_UUID
+        } else {
+            DEST_INBOUND_APP_UUID
+        },
+        order: order.unwrap_or(100),
+        xml,
+        conditions: vec![crate::ring_groups::FanoutCondition {
+            expression: expression.to_owned(),
+            break_attr: None,
+            group: 0,
+            actions: vec![crate::ring_groups::fanout_action(&action, &action_data)],
+        }],
+    }
+}
+
+/// Upsert the linked destination `dialplans` row + invalidate + `reloadxml`.
+pub(crate) async fn sync_destination_dialplan(
+    db: &sea_orm::DatabaseConnection,
+    domain: Option<uuid::Uuid>,
+    id: uuid::Uuid,
+    spec: &crate::ring_groups::AppDialplan,
+) -> Result<(), String> {
+    crate::ring_groups::sync_app_dialplan(db, domain, id, spec).await
+}
+
+/// Delete the linked destination `dialplans` row (by id — global rows carry
+/// no domain) + invalidate + `reloadxml`.
+pub(crate) async fn delete_destination_dialplan(db: &sea_orm::DatabaseConnection, id: uuid::Uuid) {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
+        .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(id))
+        .exec(db)
+        .await;
+    if let Ok(Some(row)) = pbx_db::entities::dialplans::Entity::find_by_id(id)
+        .one(db)
+        .await
+    {
+        use sea_orm::ActiveModelTrait;
+        let am: pbx_db::entities::dialplans::ActiveModel = row.into();
+        let _ = am.delete(db).await;
+    }
+    crate::fs_xml::invalidate_cache();
+    crate::fs_xml::propagate_esl(&["reloadxml"]);
+}
+
 #[tracing::instrument(skip(payload))]
 async fn create_destination(
     Extension(claims): Extension<Claims>,
@@ -1239,6 +1341,11 @@ async fn create_destination(
         _ => Some(tenant),
     };
     let now = crate::routing_db::now();
+    // PHP mints the dialplan row alongside the destination (`dialplan_uuid`
+    // passthrough when the client supplies one).
+    let dp_id = s(&payload, &["dialplan_uuid"])
+        .and_then(|v| v.parse::<uuid::Uuid>().ok())
+        .unwrap_or_else(uuid::Uuid::now_v7);
     let am = destinations::ActiveModel {
         destination_uuid: Set(crate::routing_db::new_uuid()),
         domain_id: Set(domain),
@@ -1265,7 +1372,7 @@ async fn create_destination(
             .and_then(|v| v.as_i64())
             .map(|v| v as i32)),
         destination_email: Set(s(&payload, &["destination_email"])),
-        dialplan_uuid: Set(s(&payload, &["dialplan_uuid"])),
+        dialplan_uuid: Set(Some(dp_id.to_string())),
         fax_uuid: Set(s(&payload, &["fax_uuid"])),
         user_uuid: Set(s(&payload, &["user_uuid"])),
         group_uuid: Set(s(&payload, &["group_uuid"])),
@@ -1305,7 +1412,42 @@ async fn create_destination(
         ..Default::default()
     };
     match am.insert(db).await {
-        Ok(r) => (StatusCode::CREATED, Json(ser_destination(&r))).into_response(),
+        Ok(r) => {
+            // PHP `destination_edit.php`: linked dialplan row + routing action.
+            let full_number = format!(
+                "{}{}",
+                r.destination_area_code.clone().unwrap_or_default(),
+                r.destination_number
+            );
+            let expression = r
+                .destination_number_regex
+                .clone()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| format!("^{}$", dest_regex_escape(&full_number)));
+            let spec = destination_spec(
+                &full_number,
+                &full_number,
+                &expression,
+                r.destination_condition_field.as_deref(),
+                r.destination_context.clone(),
+                r.destination_enabled,
+                r.destination_description.clone(),
+                &r.destination_type,
+                r.destination_order,
+                r.destination_app.as_deref(),
+                r.destination_data.as_deref(),
+                &dp_id,
+            );
+            if let Err(e) = sync_destination_dialplan(db, r.domain_id, dp_id, &spec).await {
+                tracing::error!(error = %e, "destination insert failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": e})),
+                )
+                    .into_response();
+            }
+            (StatusCode::CREATED, Json(ser_destination(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "destination insert failed");
             (
@@ -1522,7 +1664,56 @@ async fn patch_destination(
     }
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
-        Ok(r) => (StatusCode::OK, Json(ser_destination(&r))).into_response(),
+        Ok(r) => {
+            // Refresh the linked dialplan (mint one for legacy rows).
+            let dp_id = r
+                .dialplan_uuid
+                .as_deref()
+                .and_then(|v| v.parse::<uuid::Uuid>().ok())
+                .unwrap_or_else(uuid::Uuid::now_v7);
+            let full_number = format!(
+                "{}{}",
+                r.destination_area_code.clone().unwrap_or_default(),
+                r.destination_number
+            );
+            let expression = r
+                .destination_number_regex
+                .clone()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| format!("^{}$", dest_regex_escape(&full_number)));
+            let spec = destination_spec(
+                &full_number,
+                &full_number,
+                &expression,
+                r.destination_condition_field.as_deref(),
+                r.destination_context.clone(),
+                r.destination_enabled,
+                r.destination_description.clone(),
+                &r.destination_type,
+                r.destination_order,
+                r.destination_app.as_deref(),
+                r.destination_data.as_deref(),
+                &dp_id,
+            );
+            if let Err(e) = sync_destination_dialplan(db, r.domain_id, dp_id, &spec).await {
+                tracing::error!(error = %e, "destination update failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": e})),
+                )
+                    .into_response();
+            }
+            // Persist the minted link for legacy rows that had none (or a
+            // non-UUID value).
+            let row = if r.dialplan_uuid.as_deref() != Some(&dp_id.to_string()) {
+                let mut fix: destinations::ActiveModel = r.clone().into();
+                fix.dialplan_uuid = Set(Some(dp_id.to_string()));
+                fix.update(db).await.unwrap_or(r)
+            } else {
+                r
+            };
+            (StatusCode::OK, Json(ser_destination(&row))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "destination update failed");
             (
@@ -1550,8 +1741,15 @@ async fn delete_destination(
         .unwrap_or(None)
     {
         Some(r) if r.domain_id == Some(domain) || r.domain_id.is_none() => {
+            let dp_link = r
+                .dialplan_uuid
+                .clone()
+                .and_then(|v| v.parse::<uuid::Uuid>().ok());
             let am: destinations::ActiveModel = r.into();
             let _ = am.delete(db).await;
+            if let Some(dp) = dp_link {
+                delete_destination_dialplan(db, dp).await;
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         _ => {
@@ -2301,6 +2499,7 @@ async fn create_time_condition(
         let _ = uam.update(db).await;
     }
     crate::fs_xml::invalidate_cache();
+    crate::fs_xml::propagate_esl(&["reloadxml"]);
     match time_conditions::Entity::find_by_id(id)
         .one(db)
         .await
@@ -2572,6 +2771,7 @@ async fn patch_time_condition(
                 let _ = uam.update(db).await;
             }
             crate::fs_xml::invalidate_cache();
+            crate::fs_xml::propagate_esl(&["reloadxml"]);
             match time_conditions::Entity::find_by_id(r.time_condition_uuid.clone())
                 .one(db)
                 .await
@@ -2622,6 +2822,7 @@ async fn delete_time_condition(
             let am: time_conditions::ActiveModel = r.into();
             let _ = am.delete(db).await;
             crate::fs_xml::invalidate_cache();
+            crate::fs_xml::propagate_esl(&["reloadxml"]);
             StatusCode::NO_CONTENT.into_response()
         }
         _ => {
