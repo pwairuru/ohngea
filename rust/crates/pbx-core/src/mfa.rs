@@ -284,13 +284,13 @@ pub fn reset_marker(password_hash: &str) -> String {
 fn reset_secret() -> Vec<u8> {
     // Same secret as access tokens (single JWT_SECRET ops surface).
     // Release gate mirrors `crate::auth` exactly: missing, empty,
-    // `test-secret`, and `dev-secret-change` all panic in release builds.
-    // Tests set JWT_SECRET implicitly via the debug fallback.
+    // `test-secret`, `dev-secret-change`, and `CHANGE_ME` all panic in
+    // release builds. Tests set JWT_SECRET implicitly via the debug fallback.
     if let Ok(s) = std::env::var("JWT_SECRET") {
         let t = s.trim().to_owned();
         if !t.is_empty() {
             #[cfg(not(debug_assertions))]
-            if t == "test-secret" || t == "dev-secret-change" {
+            if t == "test-secret" || t == "dev-secret-change" || t == "CHANGE_ME" {
                 panic!("FATAL: JWT_SECRET must be set to a strong random value in release builds");
             }
             return t.into_bytes();

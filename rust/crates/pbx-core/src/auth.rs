@@ -54,9 +54,9 @@ fn jwt_secret() -> Vec<u8> {
             // refuses to boot without a real secret (see pbx-api::main),
             // this is defense-in-depth at the decode site. Mirrors the
             // production gate exactly (empty/missing/test-secret/
-            // dev-secret-change all panic in release).
+            // dev-secret-change/CHANGE_ME all panic in release).
             #[cfg(not(debug_assertions))]
-            if t == "test-secret" || t == "dev-secret-change" {
+            if t == "test-secret" || t == "dev-secret-change" || t == "CHANGE_ME" {
                 panic!("FATAL: JWT_SECRET must be set to a strong random value in release builds");
             }
             return t.into_bytes();
