@@ -852,6 +852,116 @@ async fn acl_B(token: &str) {
     );
 }
 
+/// B-feature call flows: seed `live-b-flow` ext 9107 -> dialplan XML carries
+/// `^9107$` + `call_flow_uuid=<uuid>` + `call_flow.lua`. Cleanup: DELETE flow
+/// (linked dialplan cascades); the hunt must no longer match 9107.
+#[allow(non_snake_case)]
+async fn call_flow_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/call_flows",
+        serde_json::json!({"name": "live-b-flow", "extension": "9107"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed call flow: {b}");
+    let flow_uuid = b["call_flow_uuid"].as_str().unwrap().to_string();
+
+    let mut found = false;
+    for _ in 0..5 {
+        let (s, xml) = get_xml_bearer(
+            token,
+            "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "dialplan fetch");
+        if xml.contains("^9107$")
+            && xml.contains(&format!("call_flow_uuid={flow_uuid}"))
+            && xml.contains("call_flow.lua")
+        {
+            found = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(found, "dialplan must carry the call-flow glue for 9107");
+
+    let s = delete_bearer(token, &format!("/api/v1/call_flows/{flow_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete call flow: {s}"
+    );
+
+    let mut gone = false;
+    for _ in 0..5 {
+        let (s, xml) = get_xml_bearer(
+            token,
+            "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "dialplan fetch after delete");
+        if !xml.contains("9107") {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(gone, "dialplan must drop the deleted call flow 9107");
+}
+
+/// B-feature destinations: seed `9108` with no app -> linked dialplan renders
+/// the `transfer 9108 XML <context>` fallback under a `^9108$` condition.
+/// Cleanup: DELETE destination (linked dialplan cascades); the hunt must no
+/// longer match 9108.
+#[allow(non_snake_case)]
+async fn destination_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/destinations",
+        serde_json::json!({"destination": "9108"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed destination: {b}");
+    let dest_uuid = b["destination_uuid"].as_str().unwrap().to_string();
+
+    let mut found = false;
+    for _ in 0..5 {
+        let (s, xml) = get_xml_bearer(
+            token,
+            "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "dialplan fetch");
+        if xml.contains("^9108$") && xml.contains("transfer") {
+            found = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(found, "dialplan must carry ^9108$ + transfer");
+
+    let s = delete_bearer(token, &format!("/api/v1/destinations/{dest_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete destination: {s}"
+    );
+
+    let mut gone = false;
+    for _ in 0..5 {
+        let (s, xml) = get_xml_bearer(
+            token,
+            "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "dialplan fetch after delete");
+        if !xml.contains("9108") {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(gone, "dialplan must drop the deleted destination 9108");
+}
+
 /// B-core entry: extensions -> dialplan -> sofia/gateway -> vars -> CDR.
 #[tokio::test]
 #[ignore]
@@ -890,4 +1000,22 @@ async fn live_B_features() {
     voicemail_dir_B(&token).await;
     moh_B(&token).await;
     acl_B(&token).await;
+}
+
+/// B-features entry (flows + destinations): call flow -> destination.
+/// The `esl` gate loud-fails when FS is down; the trailing `reloadxml`
+/// proves the fan-out propagation reached the live switch.
+#[tokio::test]
+#[ignore]
+#[allow(non_snake_case)]
+async fn live_B_flows_dests() {
+    let esl = require_live_esl();
+    let token = login_token().await;
+    call_flow_B(&token).await;
+    destination_B(&token).await;
+    let reloaded = esl.try_api("reloadxml").unwrap_or_default();
+    assert!(
+        reloaded.contains("+OK"),
+        "live FS must accept reloadxml, got {reloaded:?}"
+    );
 }
