@@ -23,7 +23,9 @@
 //! ```
 //! Env knobs: COUNT (4), BASE_EXT (2001), LOAD_DOMAIN (live-b.local — shared
 //! live tenant; isolated RANGE, see seed_load_extension),
-//! EXT_PW/SIP_PASS (1234), SOAK_ITERS (0 = infinite), SOAK_CYCLE_SECS (60),
+//! EXT_PW/SIP_PASS (1234), SOAK_ITERS (0 = infinite), SOAK_CYCLE_SECS (60 —
+//! floored to 15: a cycle holds SOAK_HOLD_SECS + visibility/drain polls + the
+//! CDR window, so a lower cadence overlaps cycles),
 //! SOAK_HOLD_SECS (4), SOAK_MAX_CONSEC_FAIL (3),
 //! SOAK_CSV (default <crate>/../../target/live-soak-results.csv),
 //! LIVE_C_ADMIN_PW / LIVE_API_BASE / RUST_API_PORT (as in the load driver).
@@ -70,6 +72,15 @@ fn base_ext() -> u32 {
         .unwrap_or(2001)
 }
 
+/// SIP/RTP farm port base (logged per CSV line so cycles are attributable
+/// to their farm config).
+fn base_sport() -> u16 {
+    std::env::var("BASE_SPORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5081)
+}
+
 fn ext_pw() -> String {
     std::env::var("EXT_PW").unwrap_or_else(|_| "1234".to_owned())
 }
@@ -82,6 +93,10 @@ fn soak_iters() -> u64 {
 }
 
 fn cycle_secs() -> u64 {
+    // Floored to 15s at the call site (`.max(15)`): a cycle always spends
+    // HOLD_SECS + up to 60s proving the uuid visible/vanished + up to 60s on
+    // the CDR window, so a lower cadence would overlap cycles and pile ESL
+    // polls onto the switch (risk #4).
     std::env::var("SOAK_CYCLE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -342,12 +357,15 @@ fn seed_load_extension(base: &str, token: &str, ext: &str) -> String {
 }
 
 async fn regs_up_contains_all(esl: &pbx_fs::esl::RealEs, users: &[String]) {
+    // Token match on `user@` (not a bare substring): ext `2001` must not
+    // match a longer `20010` registration line.
+    let tokens: Vec<String> = users.iter().map(|u| format!("{u}@")).collect();
     let mut last = String::new();
     for _ in 0..90 {
         last = esl
             .try_api("sofia status profile internal reg")
             .expect("live FS must answer sofia reg");
-        if users.iter().all(|u| last.contains(u)) {
+        if tokens.iter().all(|t| last.contains(t)) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -355,7 +373,7 @@ async fn regs_up_contains_all(esl: &pbx_fs::esl::RealEs, users: &[String]) {
     let missing: Vec<&str> = users
         .iter()
         .map(|s| s.as_str())
-        .filter(|u| !last.contains(*u))
+        .filter(|u| !last.contains(&format!("{u}@")))
         .collect();
     panic!("sipp-load regs missing ({missing:?}): {:.2000}", last);
 }
@@ -376,6 +394,55 @@ async fn wait_channels_while(
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     last
+}
+
+/// Fetch EVERY CDR row across pages. The API caps `per_page` at 100
+/// (pbx_db::pagination::MAX_PER_PAGE — larger values silently clamp, and this
+/// endpoint has no sort/newest-first param), so a single page truncates once
+/// history grows past 100 rows (a 24h soak posts ~2880 legs) and a `before`
+/// snapshot from page 1 alone would false-positive old page-2+ rows as
+/// fresh. Walk `page=1..` until a short page or `collected >= total`; the
+/// 100-page cap (10k rows) bounds a runaway table.
+fn fetch_all_cdr(base: &str, token: &str) -> Vec<serde_json::Value> {
+    let mut all = Vec::new();
+    for page in 1..=100u64 {
+        let (s, v) = curl_json(
+            "GET",
+            &format!("{base}/api/v1/cdr?show=all&per_page=100&page={page}"),
+            Some(token),
+            None,
+        );
+        if s != 200 {
+            eprintln!("[live_soak] WARN cdr page {page}: {s} {v}");
+            break;
+        }
+        let total = v["total"].as_u64().unwrap_or(u64::MAX);
+        let mut rows: Vec<serde_json::Value> = v["data"].as_array().cloned().unwrap_or_default();
+        let n = rows.len();
+        all.append(&mut rows);
+        if n < 100 || (all.len() as u64) >= total {
+            break;
+        }
+    }
+    all
+}
+
+/// Best-effort kill-all sweep of every live channel. Called BEFORE the
+/// max-fail panic so the failed cycle's channel never leaks on the switch.
+/// Never fails the run, only logs.
+fn kill_all_sweep(esl: &pbx_fs::esl::RealEs) {
+    let chans = pbx_fs::esl::live_channels(esl).expect("live FS must answer show channels as json");
+    for c in &chans {
+        let r = esl
+            .try_api(&format!("uuid_kill {}", c.uuid))
+            .unwrap_or_default();
+        if !r.contains("+OK") {
+            eprintln!("[live_soak] SWEEP KILL FAIL {}: {r:?}", c.uuid);
+        }
+    }
+    if !chans.is_empty() {
+        eprintln!("[live_soak] sweep killed {}", chans.len());
+    }
 }
 
 fn host_specs() -> String {
@@ -406,7 +473,10 @@ fn csv_line(line: &str) {
     let path = csv_path();
     let is_new = !path.exists();
     let mut prev = if is_new {
-        format!("# host: {}\n# one line per 1/min cycle\nts,iter,pair,originated,killed,cdr_ok,consec_fail\n", host_specs())
+        format!(
+            "# host: {}\n# one line per cycle; farm COUNT/BASE_EXT/BASE_SPORT baked per line from env\nts,count,base_ext,base_sport,iter,pair,originated,killed,cdr_ok,consec_fail\n",
+            host_specs()
+        )
     } else {
         String::new()
     };
@@ -431,6 +501,7 @@ async fn live_soak_1_per_min() {
     let t0 = std::time::Instant::now();
     let n = count();
     let bext = base_ext();
+    let bsport = base_sport();
     let domain = load_domain();
     assert!(n >= 2, "COUNT must be >= 2, got {n}");
     eprintln!("[live_soak] host: {}", host_specs());
@@ -466,29 +537,17 @@ async fn live_soak_1_per_min() {
         // Per-cycle re-login: access tokens live 3600s; a 24h soak holding
         // one token would 401-fail every cycle after the first hour.
         let token = live_login(&base);
+        // Paginated snapshot (per_page caps at 100 server-side): a page-1-only
+        // snapshot would false-positive old page-2+ rows as fresh.
         let before: std::collections::HashSet<String> = {
-            let (s, v) = curl_json(
-                "GET",
-                &format!("{base}/api/v1/cdr?show=all&per_page=100"),
-                Some(&token),
-                None,
-            );
-            if s != 200 {
-                eprintln!("[live_soak] iter {iter}: cdr snapshot {s} {v}");
-                std::collections::HashSet::new()
-            } else {
-                v["data"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|r| {
-                        r.get("cdr_uuid")
-                            .and_then(|u| u.as_str())
-                            .map(|u| u.to_string())
-                    })
-                    .collect()
-            }
+            fetch_all_cdr(&base, &token)
+                .iter()
+                .filter_map(|r| {
+                    r.get("cdr_uuid")
+                        .and_then(|u| u.as_str())
+                        .map(|u| u.to_string())
+                })
+                .collect()
         };
 
         let mut originated = 0;
@@ -512,29 +571,15 @@ async fn live_soak_1_per_min() {
                             .await;
                     if !rest.iter().any(|c| c.uuid == uuid) {
                         for _ in 0..30 {
-                            let (s, v) = curl_json(
-                                "GET",
-                                &format!("{base}/api/v1/cdr?show=all&per_page=100"),
-                                Some(&token),
-                                None,
-                            );
-                            if s != 200 {
-                                break;
-                            }
-                            let fresh: Vec<&serde_json::Value> = v["data"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter(|r| {
-                                            !before.contains(
-                                                r.get("cdr_uuid")
-                                                    .and_then(|u| u.as_str())
-                                                    .unwrap_or(""),
-                                            )
-                                        })
-                                        .collect()
+                            let rows = fetch_all_cdr(&base, &token);
+                            let fresh: Vec<&serde_json::Value> = rows
+                                .iter()
+                                .filter(|r| {
+                                    !before.contains(
+                                        r.get("cdr_uuid").and_then(|u| u.as_str()).unwrap_or(""),
+                                    )
                                 })
-                                .unwrap_or_default();
+                                .collect();
                             let leg = |user: &str| {
                                 fresh.iter().any(|r| {
                                     r.get("caller_id_number").and_then(|x| x.as_str()) == Some(user)
@@ -559,6 +604,19 @@ async fn live_soak_1_per_min() {
             eprintln!("[live_soak] iter {iter}: ORIGINATE FAIL {a}->{b}: {raw:?}");
         }
 
+        // Whole-switch drain at cycle end, like the load driver: exactly one
+        // call may exist this cycle and it must be gone. Gated on killed==1 —
+        // a failed cycle (killed==0) is counted by the 3-strike rule, not by
+        // an immediate panic here.
+        if killed == 1 {
+            let drained = wait_channels_while(&esl, 60, |cs| cs.is_empty()).await;
+            assert!(
+                drained.is_empty(),
+                "live channels must drain to 0 at cycle {iter} end, still up: {}",
+                drained.len()
+            );
+        }
+
         let ok = originated == 1 && killed == 1 && cdr_ok == 1;
         if ok {
             consec_fail = 0;
@@ -570,7 +628,7 @@ async fn live_soak_1_per_min() {
             .unwrap_or_default()
             .as_secs();
         csv_line(&format!(
-            "{ts},{iter},{a}-{b},{originated},{killed},{cdr_ok},{consec_fail}"
+            "{ts},{n},{bext},{bsport},{iter},{a}-{b},{originated},{killed},{cdr_ok},{consec_fail}"
         ));
         eprintln!(
             "[live_soak] iter {iter} ok={ok} consec_fail={consec_fail} ({:?}/cycle)",
@@ -578,7 +636,12 @@ async fn live_soak_1_per_min() {
         );
 
         if consec_fail >= max_fail {
-            panic!("soak abort: {consec_fail} consecutive failures (see csv) — switch or API is down, operator action required");
+            // Best-effort kill-all BEFORE panicking so the failed cycle's
+            // channel (and any strays) never leaks on the switch.
+            kill_all_sweep(&esl);
+            panic!(
+                "soak abort: {consec_fail} consecutive failures (see csv) — switch or API is down, operator action required"
+            );
         }
         if limit > 0 && iter >= limit {
             break;
@@ -588,6 +651,15 @@ async fn live_soak_1_per_min() {
             tokio::time::sleep(std::time::Duration::from_secs(cadence - spent)).await;
         }
     }
+
+    // Run-end guarantee (mirrors the load driver): the switch must be empty
+    // after the last cycle, not just the last cycle's uuid gone.
+    let drained = wait_channels_while(&esl, 60, |cs| cs.is_empty()).await;
+    assert!(
+        drained.is_empty(),
+        "live channels must drain to 0 at soak end, still up: {}",
+        drained.len()
+    );
 
     let token_end = live_login(&base);
     for uuid in &uuids {

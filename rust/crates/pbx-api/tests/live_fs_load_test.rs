@@ -90,6 +90,15 @@ fn base_ext() -> u32 {
         .unwrap_or(2001)
 }
 
+/// SIP/RTP farm port base (sipp-load entrypoint binds BASE_SPORT+; logged
+/// per CSV line so runs are attributable to their farm config).
+fn base_sport() -> u16 {
+    std::env::var("BASE_SPORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5081)
+}
+
 fn ext_pw() -> String {
     std::env::var("EXT_PW").unwrap_or_else(|_| "1234".to_owned())
 }
@@ -362,14 +371,17 @@ fn seed_load_extension(base: &str, token: &str, ext: &str) -> String {
 /// sipp-load regs gate: `sofia status profile internal reg` must contain ALL
 /// COUNT users (90x2s — the farm re-REGISTERs on a loop so a slow container
 /// still converges, plus post-reloadxml re-registration storm headroom).
-/// Loud fail — never originate into SUBSCRIBER_ABSENT.
+/// Token match on `user@` (not a bare substring): ext `2001` must not match
+/// a longer `20010` registration line. Loud fail — never originate into
+/// SUBSCRIBER_ABSENT.
 async fn regs_up_contains_all(esl: &pbx_fs::esl::RealEs, users: &[String]) {
+    let tokens: Vec<String> = users.iter().map(|u| format!("{u}@")).collect();
     let mut last = String::new();
     for _ in 0..90 {
         last = esl
             .try_api("sofia status profile internal reg")
             .expect("live FS must answer sofia reg");
-        if users.iter().all(|u| last.contains(u)) {
+        if tokens.iter().all(|t| last.contains(t)) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -377,7 +389,7 @@ async fn regs_up_contains_all(esl: &pbx_fs::esl::RealEs, users: &[String]) {
     let missing: Vec<&str> = users
         .iter()
         .map(|s| s.as_str())
-        .filter(|u| !last.contains(*u))
+        .filter(|u| !last.contains(&format!("{u}@")))
         .collect();
     panic!("sipp-load regs missing ({missing:?}): {:.2000}", last);
 }
@@ -398,6 +410,54 @@ async fn wait_channels_while(
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     last
+}
+
+/// Fetch EVERY CDR row across pages. The API caps `per_page` at 100
+/// (pbx_db::pagination::MAX_PER_PAGE — larger values silently clamp, and this
+/// endpoint has no sort/newest-first param), so a single page truncates at
+/// N=100 (50 pairs = 100 fresh legs + history) and a `before` snapshot from
+/// page 1 alone would false-positive old page-2+ rows as fresh. Walk
+/// `page=1..` until a short page or `collected >= total`; the 100-page cap
+/// (10k rows) bounds a runaway table.
+fn fetch_all_cdr(base: &str, token: &str) -> Vec<serde_json::Value> {
+    let mut all = Vec::new();
+    for page in 1..=100u64 {
+        let (s, v) = curl_json(
+            "GET",
+            &format!("{base}/api/v1/cdr?show=all&per_page=100&page={page}"),
+            Some(token),
+            None,
+        );
+        if s != 200 {
+            eprintln!("[live_load] WARN cdr page {page}: {s} {v}");
+            break;
+        }
+        let total = v["total"].as_u64().unwrap_or(u64::MAX);
+        let mut rows: Vec<serde_json::Value> = v["data"].as_array().cloned().unwrap_or_default();
+        let n = rows.len();
+        all.append(&mut rows);
+        if n < 100 || (all.len() as u64) >= total {
+            break;
+        }
+    }
+    all
+}
+
+/// Best-effort kill-all sweep of every live channel (abort-path hygiene —
+/// never fails the run, only logs).
+fn kill_all_sweep(esl: &pbx_fs::esl::RealEs) {
+    let chans = pbx_fs::esl::live_channels(esl).expect("live FS must answer show channels as json");
+    for c in &chans {
+        let r = esl
+            .try_api(&format!("uuid_kill {}", c.uuid))
+            .unwrap_or_default();
+        if !r.contains("+OK") {
+            eprintln!("[live_load] SWEEP KILL FAIL {}: {r:?}", c.uuid);
+        }
+    }
+    if !chans.is_empty() {
+        eprintln!("[live_load] sweep killed {}", chans.len());
+    }
 }
 
 /// Host specs for the run-log CSV header (best-effort; never fails the run).
@@ -431,7 +491,10 @@ fn csv_line(line: &str) {
     let path = csv_path();
     let is_new = !path.exists();
     let mut prev = if is_new {
-        format!("# host: {}\n# domain farm: COUNT/BASE_EXT/BASE_SPORT from env\nts,attempted,originated_ok,peak,kill_ok,cdr_ok_60s\n", host_specs())
+        format!(
+            "# host: {}\n# farm COUNT/BASE_EXT/BASE_SPORT baked per line from env\nts,count,base_ext,base_sport,attempted,originated_ok,peak,kill_ok,cdr_ok_60s\n",
+            host_specs()
+        )
     } else {
         String::new()
     };
@@ -455,6 +518,7 @@ async fn live_load_pairs() {
     let t0 = std::time::Instant::now();
     let n = count();
     let bext = base_ext();
+    let bsport = base_sport();
     let domain = load_domain();
     assert!(n >= 2, "COUNT must be >= 2 (pairs), got {n}");
     eprintln!("[live_load] host: {}", host_specs());
@@ -485,21 +549,12 @@ async fn live_load_pairs() {
     regs_up_contains_all(&esl, &users).await;
     eprintln!("[live_load] regs up (all {n}): {:?}", t0.elapsed());
 
-    // Snapshot pre-existing CDR uuids: graded rows must be NEW (from THIS
-    // run), never leftovers. Superadmin show=all: the import attributes by
-    // payload domain, never by our Bearer tenant.
+    // Snapshot pre-existing CDR uuids across ALL pages: graded rows must be
+    // NEW (from THIS run), never leftovers. Superadmin show=all: the import
+    // attributes by payload domain, never by our Bearer tenant. Paginated
+    // (fetch_all_cdr) because per_page caps at 100 server-side.
     let before: std::collections::HashSet<String> = {
-        let (s, v) = curl_json(
-            "GET",
-            &format!("{base}/api/v1/cdr?show=all&per_page=100"),
-            Some(&token),
-            None,
-        );
-        assert_eq!(s, 200, "live cdr list: {v}");
-        v["data"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        fetch_all_cdr(&base, &token)
             .iter()
             .filter_map(|r| {
                 r.get("cdr_uuid")
@@ -527,6 +582,8 @@ async fn live_load_pairs() {
     };
     let mut call_uuids: Vec<(String, String, String)> = Vec::with_capacity(attempted);
     let mut originated_ok = 0usize;
+    let mut consec_fail = 0u32;
+    let mut dead_early = false;
     let mut peak = 0usize;
     for (a, b) in &pairs {
         let raw = esl.try_api(&format!(
@@ -535,13 +592,25 @@ async fn live_load_pairs() {
         match raw.as_deref().and_then(pbx_fs::esl::parse_originate_uuid) {
             Some(uuid) => {
                 originated_ok += 1;
+                consec_fail = 0;
                 call_uuids.push((a.clone(), b.clone(), uuid));
             }
-            None => eprintln!("[live_load] ORIGINATE FAIL {a}->{b}: {raw:?}"),
+            None => {
+                consec_fail += 1;
+                eprintln!("[live_load] ORIGINATE FAIL {a}->{b}: {raw:?}");
+            }
         }
         let chans =
             pbx_fs::esl::live_channels(&esl).expect("live FS must answer show channels as json");
         peak = peak.max(chans.len());
+        // 3-strike rule (mirrors the soak abort): a dead switch or dead farm
+        // fails every originate — stop dialing instead of burning the rest of
+        // the loop at LOAD_RATE.
+        if consec_fail >= 3 {
+            eprintln!("[live_load] ABORT: 3 consecutive ORIGINATE fails — switch or farm is down");
+            dead_early = true;
+            break;
+        }
         if gap > 0.0 {
             tokio::time::sleep(std::time::Duration::from_secs_f64(gap)).await;
         }
@@ -550,6 +619,33 @@ async fn live_load_pairs() {
         "[live_load] originated {originated_ok}/{attempted} (peak so far {peak}): {:?}",
         t0.elapsed()
     );
+
+    // Dead-switch fast path: never pay the hold + drain + 60s CDR window on a
+    // switch that originated nothing (or tripped the 3-strike rule) — kill
+    // what little exists, log the CSV line, panic loudly for the operator.
+    if originated_ok == 0 || dead_early {
+        let mut kill_ok = 0usize;
+        for (_, _, uuid) in &call_uuids {
+            if esl
+                .try_api(&format!("uuid_kill {uuid}"))
+                .unwrap_or_default()
+                .contains("+OK")
+            {
+                kill_ok += 1;
+            }
+        }
+        kill_all_sweep(&esl);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        csv_line(&format!(
+            "{ts},{n},{bext},{bsport},{attempted},{originated_ok},{peak},{kill_ok},0"
+        ));
+        panic!(
+            "load abort: originated {originated_ok}/{attempted} (3-strike={dead_early}) — switch or farm is down, operator action required"
+        );
+    }
 
     // Every originated uuid must become visible (60x1s), then hold so
     // billsec accrues on ALL legs before the kill-all.
@@ -592,26 +688,16 @@ async fn live_load_pairs() {
 
     // Fresh CDR pairs: one leg per direction, each addressed to itself
     // (a->a + b->b), NORMAL_CLEARING, billsec>=1, NEW since `before`.
-    // 60s window at 2s poll (risk #10: widen under N=100 load if needed).
+    // Paginated fetch (per_page caps at 100 server-side — a single page
+    // truncates at N=100); 60s window at 2s poll (risk #10: widen under
+    // N=100 load if needed).
     let mut cdr_ok_60s = 0usize;
     for _ in 0..30 {
-        let (s, v) = curl_json(
-            "GET",
-            &format!("{base}/api/v1/cdr?show=all&per_page=100"),
-            Some(&token),
-            None,
-        );
-        assert_eq!(s, 200, "live cdr list: {v}");
-        let fresh: Vec<&serde_json::Value> = v["data"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|r| {
-                        !before.contains(r.get("cdr_uuid").and_then(|u| u.as_str()).unwrap_or(""))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows = fetch_all_cdr(&base, &token);
+        let fresh: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| !before.contains(r.get("cdr_uuid").and_then(|u| u.as_str()).unwrap_or("")))
+            .collect();
         let leg = |user: &str| {
             fresh.iter().any(|r| {
                 r.get("caller_id_number").and_then(|x| x.as_str()) == Some(user)
@@ -636,7 +722,7 @@ async fn live_load_pairs() {
         .unwrap_or_default()
         .as_secs();
     csv_line(&format!(
-        "{ts},{attempted},{originated_ok},{peak},{kill_ok},{cdr_ok_60s}"
+        "{ts},{n},{bext},{bsport},{attempted},{originated_ok},{peak},{kill_ok},{cdr_ok_60s}"
     ));
 
     // Cleanup (best-effort): single-row DELETE 404s under RLS on the live

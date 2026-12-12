@@ -43,6 +43,21 @@
 #   SIP/RTP stay on the compose network (no host ports); media FS<->sipp is
 #   container-internal, so host RTP publish only matters for host-side capture.
 #
+# REVIEW-T9 mount ownership (fix round): the two freeswitch override mounts
+# below are T9-owned, and their SOURCES
+# (rust/tests/sipp/load/xml_curl.load.conf.xml +
+# xml_cdr.load.conf.xml) exist in the working tree but are deliberately
+# UNCOMMITTED — they carry the live-stack rotation secret (treat like env,
+# never git). Committed no-secret templates live beside them
+# (*.load.conf.xml.tpl, `__FS_XML_PASSWORD__` placeholder); regenerate with:
+#   cd rust/tests/sipp/load
+#   sed "s/__FS_XML_PASSWORD__/$FS_XML_PASSWORD/" xml_curl.load.conf.xml.tpl > xml_curl.load.conf.xml
+#   sed "s/__FS_XML_PASSWORD__/$FS_XML_PASSWORD/" xml_cdr.load.conf.xml.tpl > xml_cdr.load.conf.xml
+# `docker compose -f rust/live-compose.yml -f rust/live-load.compose.yml
+#   config` verifies the overlay renders (a bare `-f rust/live-load.compose.yml
+#   config` CANNOT resolve — this file only extends base services, so always
+#   pass both -f flags; verified exit 0 with dummy env).
+#
 # Host specs for the run log are recorded by the test drivers (CSV `# host:`
 # header + stderr banner): nproc / free / df / compose + image digests.
 # Reference smoke host (2026-12-12): 8 cpu, 31G RAM, 443G disk (99% used —
