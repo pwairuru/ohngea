@@ -1681,10 +1681,25 @@ mod tests {
     fn ser_device_masks_password_on_read_paths() {
         // Regression: list/get/patch must never emit the cleartext secret.
         let v = ser_device(&test_device(), None);
-        let pw = v.get("device_password").and_then(|p| p.as_str());
-        assert!(
-            pw != Some("s3cret"),
+        assert_eq!(
+            v.get("device_password").and_then(|p| p.as_str()),
+            Some("***"),
             "read path must mask device_password: {v}"
         );
+    }
+
+    #[test]
+    fn ser_device_omits_empty_password() {
+        // Empty/None secrets stay null/absent — never the mask placeholder.
+        for secret in [Some(String::new()), None] {
+            let mut m = test_device();
+            m.device_password = secret;
+            let v = ser_device(&m, None);
+            let pw = v.get("device_password").and_then(|p| p.as_str());
+            assert!(
+                pw != Some("***") && pw != Some("s3cret"),
+                "empty secret must not emit a value: {v}"
+            );
+        }
     }
 }

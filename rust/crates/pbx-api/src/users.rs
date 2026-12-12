@@ -472,66 +472,10 @@ async fn delete_user(
     }
 }
 
-// ---- password policy config (parity: Python `_validate_password_strength`
-// defaults + `users/password_*` default_settings rows; Users.tsx policy UI) ----
-fn parse_policy_bool(raw: &str, fallback: bool) -> bool {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => true,
-        "false" | "0" | "no" | "off" => false,
-        _ => fallback,
-    }
-}
-
-async fn password_config(
-    Extension(claims): Extension<pbx_core::auth::Claims>,
-) -> impl IntoResponse {
-    // Auth-only: any authenticated user may read (no perm gate).
-    // `require_tenant` already 401s unauthenticated callers.
-    let db = crate::routing_db::conn().await;
-    let domain = crate::routing_db::tenant_domain(db, &claims).await;
-    // Per-domain override wins over the global default (Python
-    // `_get_domain_setting` chain parity); missing/unparseable rows fall
-    // back to compiled defaults — never 404/500 on missing rows.
-    let len_raw = pbx_db::seeds::resolve_setting(db, domain, "users", "password_length", "numeric")
-        .await
-        .unwrap_or(None);
-    let num_raw = pbx_db::seeds::resolve_setting(db, domain, "users", "password_number", "boolean")
-        .await
-        .unwrap_or(None);
-    let lower_raw =
-        pbx_db::seeds::resolve_setting(db, domain, "users", "password_lowercase", "boolean")
-            .await
-            .unwrap_or(None);
-    let upper_raw =
-        pbx_db::seeds::resolve_setting(db, domain, "users", "password_uppercase", "boolean")
-            .await
-            .unwrap_or(None);
-    let special_raw =
-        pbx_db::seeds::resolve_setting(db, domain, "users", "password_special", "boolean")
-            .await
-            .unwrap_or(None);
-    let min_length: u32 = len_raw
-        .as_deref()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(12);
-    Json(serde_json::json!({
-        "min_length": min_length,
-        "require_number": num_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
-        "require_upper": upper_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
-        "require_lower": lower_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
-        "require_special": special_raw.as_deref().map(|v| parse_policy_bool(v, false)).unwrap_or(false),
-    }))
-    .into_response()
-}
-
 pub fn users_router() -> Router {
     Router::new()
         .route("/api/v1/users", post(create_user).get(list_users))
         .route("/api/v1/users/", post(create_user).get(list_users))
-        .route(
-            "/api/v1/users/password-config",
-            axum::routing::get(password_config),
-        )
         .route("/api/v1/users/bulk", post(bulk_users))
         .route("/api/v1/users/import", post(import_users))
         .route(

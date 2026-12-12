@@ -951,8 +951,13 @@ fn apply_patch(
             am.extension = Set(ext);
         }
     }
-    // SIP credential: write-only via create/rotate, never via PATCH.
-    // Rotate with POST /api/v1/extensions/{id}/rotate (extension_edit).
+    // SIP credential is write-only via create/rotate, never via PATCH:
+    // a `password` key is rejected (422) rather than silently ignored so
+    // callers learn the rotate endpoint. Rotate with
+    // POST /api/v1/extensions/{id}/rotate (extension_edit).
+    if payload.get("password").is_some() {
+        return Err("use POST /api/v1/extensions/{id}/rotate".to_owned());
+    }
     if let Some(v) = payload.get("number_alias") {
         apply_opt_str(&mut am.number_alias, v);
     }
@@ -1861,7 +1866,7 @@ async fn rotate_extension(
             tracing::error!(error = %e, id = %id, "extension rotate failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"detail": format!("rotate failed: {e}")})),
+                Json(serde_json::json!({"detail": "rotate failed"})),
             )
                 .into_response()
         }
@@ -1896,7 +1901,7 @@ pub fn extensions_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::Extension;
+    use super::{apply_patch, Extension};
 
     fn test_extension() -> Extension {
         Extension {
@@ -1959,6 +1964,22 @@ mod tests {
             dial_domain: None,
             follow_me_destinations: None,
         }
+    }
+
+    #[test]
+    fn patch_rejects_password_with_rotate_hint() {
+        // Regression: PATCH must not silently drop `password` (200 no-op).
+        let mut am: pbx_db::entities::extensions::ActiveModel = Default::default();
+        let err = apply_patch(&mut am, &serde_json::json!({"password": "s3cret"}))
+            .expect_err("password via PATCH must be rejected");
+        assert!(
+            err.contains("rotate"),
+            "rejection must point at the rotate endpoint: {err}"
+        );
+        // Non-secret fields still apply cleanly.
+        let mut am: pbx_db::entities::extensions::ActiveModel = Default::default();
+        apply_patch(&mut am, &serde_json::json!({"description": "desk"}))
+            .expect("plain patch must succeed");
     }
 
     #[test]

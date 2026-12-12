@@ -56,7 +56,11 @@ fn ser_fax(r: &faxes::Model) -> serde_json::Value {
         "fax_email_inbound_subject_tag": r.fax_email_inbound_subject_tag,
         "fax_email_outbound_subject_tag": r.fax_email_outbound_subject_tag,
         "fax_email_outbound_authorized_senders": r.fax_email_outbound_authorized_senders,
-        "fax_pin_number": r.fax_pin_number,
+        "fax_pin_number": r
+            .fax_pin_number
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|_| "***".to_owned()),
         "fax_caller_id_name": r.fax_caller_id_name,
         "fax_caller_id_number": r.fax_caller_id_number,
         "fax_toll_allow": r.fax_toll_allow,
@@ -1323,12 +1327,50 @@ mod tests {
     fn ser_fax_masks_connection_password_on_read_paths() {
         // Regression: list/get/patch must never emit the cleartext secret.
         let v = ser_fax(&test_fax());
-        let pw = v
-            .get("fax_email_connection_password")
-            .and_then(|p| p.as_str());
-        assert!(
-            pw != Some("imap-s3cret"),
+        assert_eq!(
+            v.get("fax_email_connection_password")
+                .and_then(|p| p.as_str()),
+            Some("***"),
             "read path must mask fax_email_connection_password: {v}"
         );
+    }
+
+    #[test]
+    fn ser_fax_omits_empty_connection_password() {
+        for secret in [Some(String::new()), None] {
+            let mut m = test_fax();
+            m.fax_email_connection_password = secret;
+            let v = ser_fax(&m);
+            let pw = v
+                .get("fax_email_connection_password")
+                .and_then(|p| p.as_str());
+            assert!(
+                pw != Some("***") && pw != Some("imap-s3cret"),
+                "empty secret must not emit a value: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn ser_fax_masks_pin_number_on_read_paths() {
+        // PIN-as-secret (voicemail never-emit decision parity): a set PIN
+        // reads back as "***", empty/None stays null/absent.
+        let mut m = test_fax();
+        m.fax_pin_number = Some("1234".to_owned());
+        let v = ser_fax(&m);
+        assert_eq!(
+            v.get("fax_pin_number").and_then(|p| p.as_str()),
+            Some("***"),
+            "read path must mask fax_pin_number: {v}"
+        );
+        for secret in [Some(String::new()), None] {
+            m.fax_pin_number = secret;
+            let v = ser_fax(&m);
+            let pin = v.get("fax_pin_number").and_then(|p| p.as_str());
+            assert!(
+                pin != Some("***") && pin != Some("1234"),
+                "empty PIN must not emit a value: {v}"
+            );
+        }
     }
 }

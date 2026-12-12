@@ -1582,10 +1582,25 @@ mod tests {
     fn ser_agent_masks_password_on_read_paths() {
         // Regression: list/get/create/patch must never emit cleartext.
         let v = ser_agent(&test_agent());
-        let pw = v.get("agent_password").and_then(|p| p.as_str());
-        assert!(
-            pw != Some("agent-s3cret"),
+        assert_eq!(
+            v.get("agent_password").and_then(|p| p.as_str()),
+            Some("***"),
             "read path must mask agent_password: {v}"
         );
+    }
+
+    #[test]
+    fn ser_agent_omits_empty_password() {
+        // Empty/None secrets stay null/absent — never the mask placeholder.
+        for secret in [Some(String::new()), None] {
+            let mut m = test_agent();
+            m.agent_password = secret;
+            let v = ser_agent(&m);
+            let pw = v.get("agent_password").and_then(|p| p.as_str());
+            assert!(
+                pw != Some("***") && pw != Some("agent-s3cret"),
+                "empty secret must not emit a value: {v}"
+            );
+        }
     }
 }
