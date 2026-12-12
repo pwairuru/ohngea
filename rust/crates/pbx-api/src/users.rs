@@ -27,6 +27,9 @@ fn sstr(p: &serde_json::Value, keys: &[&str]) -> Option<String> {
 }
 
 fn ser_user(r: &users::Model) -> serde_json::Value {
+    // Secrets are NEVER emitted on read paths: `api_key` is shown once in
+    // the create response only, `user_totp_secret` only via the MFA enroll
+    // endpoint response. Presence booleans let UIs render badges.
     serde_json::json!({
         "user_uuid": r.user_uuid,
         "username": r.username,
@@ -39,12 +42,12 @@ fn ser_user(r: &users::Model) -> serde_json::Value {
         "user_time_zone": r.user_time_zone,
         "user_language": r.user_language,
         "user_type": r.user_type,
-        "api_key": r.api_key,
+        "has_api_key": r.api_key.as_deref().is_some_and(|s| !s.is_empty()),
+        "totp_enrolled": r.user_totp_secret.as_deref().is_some_and(|s| !s.is_empty()),
         "contact_uuid": r.contact_uuid,
         "contact_name_given": r.contact_name_given,
         "contact_name_family": r.contact_name_family,
         "contact_organization": r.contact_organization,
-        "user_totp_secret": r.user_totp_secret,
         "password_confirm": null,
         "username_old": r.username,
     })
@@ -204,7 +207,14 @@ async fn create_user(
         .await;
     }
     match am.insert(db).await {
-        Ok(r) => (StatusCode::CREATED, Json(ser_user(&r))).into_response(),
+        // `api_key` show-once: echoed only here, never on list/get/patch.
+        Ok(r) => {
+            let mut v = ser_user(&r);
+            if let Some(k) = r.api_key.clone().filter(|s| !s.is_empty()) {
+                v["api_key"] = serde_json::json!(k);
+            }
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, username = %username, "user insert failed");
             (
@@ -313,6 +323,8 @@ async fn patch_user(
             .into_response();
     };
     let mut am: users::ActiveModel = r.into();
+    // Write-only secrets: `api_key` / `user_totp_secret` are accepted here
+    // (user_edit-gated) but never emitted — responses go through ser_user.
     if let Some(u) = sstr(&payload, &["username"]) {
         if u.trim().is_empty() {
             tracing::warn!("user update rejected: username required");
@@ -460,10 +472,66 @@ async fn delete_user(
     }
 }
 
+// ---- password policy config (parity: Python `_validate_password_strength`
+// defaults + `users/password_*` default_settings rows; Users.tsx policy UI) ----
+fn parse_policy_bool(raw: &str, fallback: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+async fn password_config(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    // Auth-only: any authenticated user may read (no perm gate).
+    // `require_tenant` already 401s unauthenticated callers.
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    // Per-domain override wins over the global default (Python
+    // `_get_domain_setting` chain parity); missing/unparseable rows fall
+    // back to compiled defaults — never 404/500 on missing rows.
+    let len_raw = pbx_db::seeds::resolve_setting(db, domain, "users", "password_length", "numeric")
+        .await
+        .unwrap_or(None);
+    let num_raw = pbx_db::seeds::resolve_setting(db, domain, "users", "password_number", "boolean")
+        .await
+        .unwrap_or(None);
+    let lower_raw =
+        pbx_db::seeds::resolve_setting(db, domain, "users", "password_lowercase", "boolean")
+            .await
+            .unwrap_or(None);
+    let upper_raw =
+        pbx_db::seeds::resolve_setting(db, domain, "users", "password_uppercase", "boolean")
+            .await
+            .unwrap_or(None);
+    let special_raw =
+        pbx_db::seeds::resolve_setting(db, domain, "users", "password_special", "boolean")
+            .await
+            .unwrap_or(None);
+    let min_length: u32 = len_raw
+        .as_deref()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(12);
+    Json(serde_json::json!({
+        "min_length": min_length,
+        "require_number": num_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_upper": upper_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_lower": lower_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_special": special_raw.as_deref().map(|v| parse_policy_bool(v, false)).unwrap_or(false),
+    }))
+    .into_response()
+}
+
 pub fn users_router() -> Router {
     Router::new()
         .route("/api/v1/users", post(create_user).get(list_users))
         .route("/api/v1/users/", post(create_user).get(list_users))
+        .route(
+            "/api/v1/users/password-config",
+            axum::routing::get(password_config),
+        )
         .route("/api/v1/users/bulk", post(bulk_users))
         .route("/api/v1/users/import", post(import_users))
         .route(
@@ -967,4 +1035,56 @@ async fn list_user_groups(
     }
     let total = data.len();
     Json(serde_json::json!({"data": data, "total": total})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ser_user;
+
+    fn test_model() -> pbx_db::entities::users::Model {
+        pbx_db::entities::users::Model {
+            user_uuid: uuid::Uuid::now_v7(),
+            domain_id: uuid::Uuid::now_v7(),
+            username: "alice".to_owned(),
+            email: Some("alice@example.com".to_owned()),
+            user_email: Some("alice@example.com".to_owned()),
+            password_hash: "hashed".to_owned(),
+            enabled: true,
+            user_enabled: Some(true),
+            user_status: None,
+            user_time_zone: None,
+            user_language: None,
+            user_type: Some("default".to_owned()),
+            api_key: Some("super-secret-key".to_owned()),
+            contact_uuid: None,
+            contact_name_given: None,
+            contact_name_family: None,
+            contact_organization: None,
+            user_totp_secret: Some("JBSWY3DPEHPK3PXP".to_owned()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn ser_user_omits_secrets_on_read_paths() {
+        // Regression: list/get must never leak api_key or totp secret.
+        let v = ser_user(&test_model());
+        for key in ["api_key", "user_totp_secret", "password_hash"] {
+            assert!(v.get(key).is_none(), "read path must not emit `{key}`: {v}");
+        }
+        // Presence indicators stay so UIs can render badges.
+        assert_eq!(v["has_api_key"], true);
+        assert_eq!(v["totp_enrolled"], true);
+    }
+
+    #[test]
+    fn ser_user_flags_absent_secrets() {
+        let mut m = test_model();
+        m.api_key = None;
+        m.user_totp_secret = Some(String::new());
+        let v = ser_user(&m);
+        assert_eq!(v["has_api_key"], false);
+        assert_eq!(v["totp_enrolled"], false);
+    }
 }

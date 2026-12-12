@@ -235,7 +235,13 @@ async fn create_device(
             "device_firmware_version": payload.device_firmware_version,
             "device_description": payload.device_description,
             "device_username": payload.device_username,
-            "device_password": payload.password,
+            // Masked even on create (gateway masked() parity — the
+            // credential is only ever used by the provision renderer).
+            "device_password": payload
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|_| "***".to_owned()),
         })),
     )
         .into_response()
@@ -315,6 +321,14 @@ async fn list_devices(
 }
 
 fn ser_device(r: &devices::Model, line: Option<&device_lines::Model>) -> serde_json::Value {
+    // Gateway masked() parity: the device credential is never emitted in
+    // cleartext on any read path (list/get/patch/create all use this).
+    // Write-only via device_add (create) / device_edit (patch).
+    let masked_pw = r
+        .device_password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|_| "***".to_owned());
     serde_json::json!({
         "device_uuid": r.device_uuid,
         "mac": r.mac,
@@ -335,7 +349,7 @@ fn ser_device(r: &devices::Model, line: Option<&device_lines::Model>) -> serde_j
         "device_serial_number": r.device_serial_number,
         "device_description": r.device_description,
         "device_username": r.device_username,
-        "device_password": r.device_password,
+        "device_password": masked_pw,
         "device_uuid_alternate": r.device_uuid_alternate,
         "device_provisioned_date": r.device_provisioned_date,
         "device_provisioned_ip": r.device_provisioned_ip,
@@ -1623,4 +1637,54 @@ pub fn device_sub_router() -> Router {
                 .delete(delete_profile),
         )
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ser_device;
+
+    fn test_device() -> pbx_db::entities::devices::Model {
+        pbx_db::entities::devices::Model {
+            device_uuid: uuid::Uuid::now_v7(),
+            mac: "00:11:22:33:44:55".to_owned(),
+            vendor: "yealink".to_owned(),
+            model: None,
+            label: None,
+            enabled: true,
+            domain_id: None,
+            extension_uuid: None,
+            device_profile_uuid: None,
+            device_address: None,
+            device_label: None,
+            device_vendor: None,
+            device_model: None,
+            device_firmware_version: None,
+            device_template: None,
+            device_location: None,
+            device_serial_number: None,
+            device_description: None,
+            device_username: Some("admin".to_owned()),
+            device_password: Some("s3cret".to_owned()),
+            device_provisioned_date: None,
+            device_provisioned_ip: None,
+            device_provisioned_method: None,
+            device_enabled_date: None,
+            device_user_uuid: None,
+            device_uuid_alternate: None,
+            device_provisioned_agent: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn ser_device_masks_password_on_read_paths() {
+        // Regression: list/get/patch must never emit the cleartext secret.
+        let v = ser_device(&test_device(), None);
+        let pw = v.get("device_password").and_then(|p| p.as_str());
+        assert!(
+            pw != Some("s3cret"),
+            "read path must mask device_password: {v}"
+        );
+    }
 }

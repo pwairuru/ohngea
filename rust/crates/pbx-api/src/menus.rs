@@ -518,6 +518,10 @@ async fn list_databases(Extension(c): Extension<Claims>) -> impl IntoResponse {
     }
     let db = crate::routing_db::conn().await;
     let rows = databases::Entity::find().all(db).await.unwrap_or_default();
+    // Credentials (`database_username`, `database_password`, port/path) are
+    // write-only: accepted on database_add-gated create/patch (no
+    // database_edit perm exists; _add is the write gate), never serialized
+    // on any read path and never logged (handlers skip the payload).
     let data: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -637,6 +641,7 @@ async fn create_database(
         created_at: Set(crate::routing_db::now()),
     };
     match am.insert(db).await {
+        // Never echo credentials: response carries identity fields only.
         Ok(r) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"database_uuid": r.database_uuid, "database_name": r.database_name, "database_type": r.database_type})),

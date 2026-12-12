@@ -234,6 +234,9 @@ fn ser_queue(r: &call_centers::Model) -> serde_json::Value {
 }
 
 fn ser_agent(r: &call_center_agents::Model) -> serde_json::Value {
+    // Gateway masked() parity: agent credential never in cleartext on
+    // list/get/create/patch. Write-only via call_center_add-gated
+    // create (no call_center_edit perm exists; _add is the write gate).
     serde_json::json!({
         "call_center_agent_uuid": r.call_center_agent_uuid,
         "queue_id": r.queue_id,
@@ -242,7 +245,11 @@ fn ser_agent(r: &call_center_agents::Model) -> serde_json::Value {
         "agent_type": r.agent_type,
         "agent_call_timeout": r.agent_call_timeout,
         "agent_id": r.agent_id,
-        "agent_password": r.agent_password,
+        "agent_password": r
+            .agent_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|_| "***".to_owned()),
         "agent_contact": r.agent_contact,
         "agent_status": r.agent_status,
         "agent_logout": r.agent_logout,
@@ -1542,4 +1549,43 @@ pub fn call_centers_router() -> Router {
         .route("/api/v1/call_center", post(create_queue).get(list_queues))
         .route("/api/v1/call_center/", post(create_queue).get(list_queues))
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ser_agent;
+
+    fn test_agent() -> pbx_db::entities::call_center_agents::Model {
+        pbx_db::entities::call_center_agents::Model {
+            call_center_agent_uuid: uuid::Uuid::now_v7().to_string(),
+            domain_id: uuid::Uuid::now_v7(),
+            queue_id: uuid::Uuid::now_v7().to_string(),
+            user_uuid: None,
+            agent_name: "alice".to_owned(),
+            agent_type: None,
+            agent_call_timeout: None,
+            agent_id: None,
+            agent_password: Some("agent-s3cret".to_owned()),
+            agent_contact: "1001".to_owned(),
+            agent_status: "available".to_owned(),
+            agent_logout: None,
+            agent_max_no_answer: None,
+            agent_wrap_up_time: None,
+            agent_reject_delay_time: None,
+            agent_busy_delay_time: None,
+            agent_no_answer_delay_time: None,
+            agent_record: None,
+        }
+    }
+
+    #[test]
+    fn ser_agent_masks_password_on_read_paths() {
+        // Regression: list/get/create/patch must never emit cleartext.
+        let v = ser_agent(&test_agent());
+        let pw = v.get("agent_password").and_then(|p| p.as_str());
+        assert!(
+            pw != Some("agent-s3cret"),
+            "read path must mask agent_password: {v}"
+        );
+    }
 }

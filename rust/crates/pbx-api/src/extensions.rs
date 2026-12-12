@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 pub struct Extension {
     pub extension_uuid: String,
     pub extension: String,
-    pub password: String,
+    // SIP credential is NEVER serialized on read paths (gateway masked()
+    // pattern, stricter: field absent, not "***"). It is returned once in
+    // the create response and via POST /extensions/{id}/rotate.
     pub domain: String,
     pub number_alias: Option<String>,
     pub accountcode: Option<String>,
@@ -263,7 +265,6 @@ fn row_to_extension(r: &ExtModel, fallback_domain: &str) -> Extension {
     Extension {
         extension_uuid: r.extension_uuid.to_string(),
         extension: r.extension.clone(),
-        password: r.password.clone().unwrap_or_default(),
         domain: r
             .dial_string
             .clone()
@@ -756,7 +757,6 @@ async fn create_extension(
         .unwrap_or(Extension {
             extension_uuid: id.to_string(),
             extension: ext,
-            password,
             domain: domain_str.clone(),
             number_alias: payload.number_alias.clone(),
             accountcode: payload.accountcode.clone(),
@@ -818,7 +818,11 @@ async fn create_extension(
             dial_domain: payload.dial_domain.clone(),
             follow_me_destinations: payload.follow_me_destinations.clone(),
         });
-    (StatusCode::CREATED, Json(serde_json::json!(rec))).into_response()
+    // Secret-on-create: password is merged into the create response once.
+    // List/get/patch go through `Extension` (no password field) only.
+    let mut body = serde_json::to_value(&rec).unwrap_or_else(|_| serde_json::json!({}));
+    body["password"] = serde_json::json!(password);
+    (StatusCode::CREATED, Json(body)).into_response()
 }
 
 async fn list_extensions(
@@ -947,9 +951,8 @@ fn apply_patch(
             am.extension = Set(ext);
         }
     }
-    if let Some(v) = payload.get("password").and_then(|v| v.as_str()) {
-        am.password = Set(Some(v.to_owned()));
-    }
+    // SIP credential: write-only via create/rotate, never via PATCH.
+    // Rotate with POST /api/v1/extensions/{id}/rotate (extension_edit).
     if let Some(v) = payload.get("number_alias") {
         apply_opt_str(&mut am.number_alias, v);
     }
@@ -1813,6 +1816,58 @@ async fn import_extensions(
         .into_response()
 }
 
+/// POST /api/v1/extensions/{id}/rotate — mint a fresh SIP credential
+/// (extension_copy.php parity: fresh generated password per rotation).
+/// Requires `extension_edit`. Returns the secret ONCE; list/get never do.
+/// Propagates to FreeSWITCH so registrations pick up the new credential.
+#[tracing::instrument(fields(id = %id))]
+async fn rotate_extension(
+    AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "extension_edit") {
+        return (s, j).into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain_id = crate::routing_db::tenant_domain(db, &claims).await;
+    let Some(row) = find_extension_row(db, domain_id, id).await else {
+        tracing::warn!(id = %id, "extension not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Extension not found"})),
+        )
+            .into_response();
+    };
+    let fresh = pbx_db::extensions::ensure_password(None);
+    let ext = row.extension.clone();
+    let mut am: pbx_db::entities::extensions::ActiveModel = row.into();
+    am.password = Set(Some(fresh.clone()));
+    am.updated_at = Set(crate::routing_db::now());
+    use sea_orm::ActiveModelTrait;
+    match am.update(db).await {
+        Ok(_) => {
+            propagate_to_freeswitch();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "extension_uuid": id,
+                    "extension": ext,
+                    "password": fresh,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id = %id, "extension rotate failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("rotate failed: {e}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub fn extensions_router() -> Router {
     Router::new()
         .route(
@@ -1829,6 +1884,7 @@ pub fn extensions_router() -> Router {
         // CSV-style import (extension_imports.php parity).
         .route("/api/v1/extensions/import", post(import_extensions))
         .route("/api/v1/extensions/{id}/copy", post(copy_extension))
+        .route("/api/v1/extensions/{id}/rotate", post(rotate_extension))
         .route(
             "/api/v1/extensions/{id}",
             axum::routing::get(get_extension)
@@ -1836,4 +1892,84 @@ pub fn extensions_router() -> Router {
                 .delete(delete_extension),
         )
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Extension;
+
+    fn test_extension() -> Extension {
+        Extension {
+            extension_uuid: uuid::Uuid::now_v7().to_string(),
+            extension: "1001".to_owned(),
+            domain: "example.com".to_owned(),
+            number_alias: None,
+            accountcode: None,
+            effective_caller_id_name: "1001".to_owned(),
+            effective_caller_id_number: None,
+            outbound_caller_id_name: None,
+            outbound_caller_id_number: None,
+            emergency_caller_id_name: None,
+            emergency_caller_id_number: None,
+            directory_first_name: None,
+            directory_last_name: None,
+            directory_visible: false,
+            directory_exten_visible: false,
+            max_registrations: None,
+            limit_max: None,
+            limit_destination: None,
+            missed_call_app: None,
+            missed_call_data: None,
+            user_context: None,
+            toll_allow: None,
+            call_timeout: None,
+            call_group: None,
+            call_screen_enabled: false,
+            user_record: None,
+            hold_music: None,
+            auth_acl: None,
+            cidr: None,
+            sip_force_contact: None,
+            sip_force_expires: None,
+            nibble_account: None,
+            mwi_account: None,
+            sip_bypass_media: None,
+            absolute_codec_string: None,
+            force_ping: false,
+            dial_string: None,
+            do_not_disturb: false,
+            forward_all_destination: None,
+            forward_all_enabled: false,
+            forward_busy_destination: None,
+            forward_busy_enabled: false,
+            forward_no_answer_destination: None,
+            forward_no_answer_enabled: false,
+            forward_user_not_registered_destination: None,
+            forward_user_not_registered_enabled: false,
+            follow_me_uuid: None,
+            follow_me_enabled: false,
+            extension_language: None,
+            extension_dialect: None,
+            extension_voice: None,
+            extension_type: None,
+            enabled: true,
+            description: None,
+            unique_id: None,
+            dial_user: None,
+            dial_domain: None,
+            follow_me_destinations: None,
+        }
+    }
+
+    #[test]
+    fn extension_read_shape_carries_no_password() {
+        // Regression: list/get serialize `Extension`, which must not contain
+        // the SIP credential (secret-on-create/rotate only).
+        let v = serde_json::to_value(test_extension()).unwrap();
+        assert!(
+            v.get("password").is_none(),
+            "read path must not emit `password`: {v}"
+        );
+        assert!(v.get("extension").is_some());
+    }
 }

@@ -184,6 +184,35 @@ pub async fn smtp_send(
     }
 }
 
+/// Scrub bearer/reset tokens from email bodies before serialization.
+///
+/// The password-reset flow stores `token=<jwt>` inside `email_body`; emitting
+/// it verbatim lets any `email_queue_view` holder harvest a live reset JWT.
+/// Every `token=<non-space-run>` is replaced with `token=[redacted]`.
+/// Pure — unit-testable.
+pub fn scrub_email_body(body: Option<String>) -> Option<String> {
+    let s = body?;
+    if !s.contains("token=") {
+        return Some(s);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i..].starts_with(&['t', 'o', 'k', 'e', 'n', '=']) {
+            out.push_str("token=[redacted]");
+            i += "token=".len();
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 // ---- handlers ----
 #[tracing::instrument(skip(payload))]
 async fn submit_email(
@@ -272,7 +301,9 @@ async fn list_email_queue(
                 "email_from": r.email_from,
                 "email_to": r.email_to,
                 "email_subject": r.email_subject,
-                "email_body": r.email_body,
+                // Scrubbed: reset JWTs stored in the body must not be
+                // harvestable through the queue API.
+                "email_body": scrub_email_body(r.email_body.clone()),
                 "email_status": r.email_status,
                 "email_retry_count": r.email_retry_count,
                 "email_response": r.email_response,
@@ -310,7 +341,8 @@ async fn get_email(
                 "email_from": r.email_from,
                 "email_to": r.email_to,
                 "email_subject": r.email_subject,
-                "email_body": r.email_body,
+                // Scrubbed (see list_email_queue): never emit raw tokens.
+                "email_body": scrub_email_body(r.email_body.clone()),
                 "email_status": r.email_status,
                 "email_retry_count": r.email_retry_count,
                 "email_response": r.email_response,
@@ -913,5 +945,29 @@ mod tests {
         assert!(super::retry_delay_secs(0) <= super::retry_delay_secs(1));
         assert!(super::retry_delay_secs(1) <= super::retry_delay_secs(5));
         assert!(super::retry_delay_secs(10) <= 3600);
+    }
+
+    #[test]
+    fn scrub_email_body_redacts_tokens() {
+        // Regression: reset JWTs in the body must not be harvestable via
+        // list/get (previously `token=<jwt>` round-tripped verbatim).
+        let body = Some(
+            "Reset link:\nhttps://pbx/api/confirm?token=eyJhbGciOiJIUzI1NiJ9.payload.sig\ntoken=abc123 done".to_owned(),
+        );
+        let scrubbed = super::scrub_email_body(body).unwrap();
+        assert!(
+            !scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "jwt must be scrubbed: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("abc123"),
+            "bare token must be scrubbed: {scrubbed}"
+        );
+        assert!(scrubbed.contains("token=[redacted]"));
+        assert!(scrubbed.contains("Reset link:"));
+        // Bodies without tokens pass through untouched.
+        let plain = Some("Hello, no secrets here.".to_owned());
+        assert_eq!(super::scrub_email_body(plain.clone()), plain);
+        assert_eq!(super::scrub_email_body(None), None);
     }
 }

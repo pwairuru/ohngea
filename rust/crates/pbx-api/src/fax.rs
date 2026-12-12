@@ -29,6 +29,9 @@ fn valid_ext(s: &str) -> bool {
 }
 
 fn ser_fax(r: &faxes::Model) -> serde_json::Value {
+    // Gateway masked() parity: IMAP/SMTP connection password is never
+    // emitted in cleartext on list/get/patch. Write-only via fax_add-gated
+    // create/patch (no fax_edit perm exists; fax_add is the write gate).
     let mut v = serde_json::json!({
         "fax_uuid": r.fax_uuid,
         "fax_extension": r.fax_extension,
@@ -44,7 +47,11 @@ fn ser_fax(r: &faxes::Model) -> serde_json::Value {
         "fax_email_connection_security": r.fax_email_connection_security,
         "fax_email_connection_validate": r.fax_email_connection_validate,
         "fax_email_connection_username": r.fax_email_connection_username,
-        "fax_email_connection_password": r.fax_email_connection_password,
+        "fax_email_connection_password": r
+            .fax_email_connection_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|_| "***".to_owned()),
         "fax_email_connection_mailbox": r.fax_email_connection_mailbox,
         "fax_email_inbound_subject_tag": r.fax_email_inbound_subject_tag,
         "fax_email_outbound_subject_tag": r.fax_email_outbound_subject_tag,
@@ -1270,4 +1277,58 @@ pub fn fax_router() -> Router {
         )
         .route("/api/v1/fax_queue/{id}/retry", post(retry_queue))
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ser_fax;
+
+    fn test_fax() -> pbx_db::entities::faxes::Model {
+        pbx_db::entities::faxes::Model {
+            fax_uuid: uuid::Uuid::now_v7().to_string(),
+            domain_id: None,
+            fax_extension: "2001".to_owned(),
+            fax_name: "Front desk".to_owned(),
+            description: None,
+            enabled: true,
+            dialplan_uuid: None,
+            fax_destination_number: None,
+            fax_prefix: None,
+            fax_email_connection_type: None,
+            fax_email_connection_host: Some("imap.example.com".to_owned()),
+            fax_email_connection_port: None,
+            fax_email_connection_security: None,
+            fax_email_connection_validate: None,
+            fax_email_connection_username: Some("fax@example.com".to_owned()),
+            fax_email_connection_password: Some("imap-s3cret".to_owned()),
+            fax_email_connection_mailbox: None,
+            fax_email_inbound_subject_tag: None,
+            fax_email_outbound_subject_tag: None,
+            fax_email_outbound_authorized_senders: None,
+            fax_pin_number: None,
+            fax_caller_id_name: None,
+            fax_caller_id_number: None,
+            fax_toll_allow: None,
+            fax_file: None,
+            fax_user_list: None,
+            fax_forward_number: None,
+            fax_send_channels: None,
+            accountcode: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn ser_fax_masks_connection_password_on_read_paths() {
+        // Regression: list/get/patch must never emit the cleartext secret.
+        let v = ser_fax(&test_fax());
+        let pw = v
+            .get("fax_email_connection_password")
+            .and_then(|p| p.as_str());
+        assert!(
+            pw != Some("imap-s3cret"),
+            "read path must mask fax_email_connection_password: {v}"
+        );
+    }
 }
