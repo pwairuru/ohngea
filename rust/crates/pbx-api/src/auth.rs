@@ -294,6 +294,17 @@ const RESET_CONFIRM_LIMIT: u32 = 10; // per ip per 5 minutes
 const WINDOW_MIN_SECS: u64 = 60;
 const WINDOW_5MIN_SECS: u64 = 300;
 
+/// Window for the two login failure buckets. Each login costs ~2-6s here
+/// (bcrypt cost-12 under box contention), so 11 sequential test logins can
+/// span longer than the prod 60s window and the window would expire
+/// mid-test — a timing flake, not a logic bug. Test builds therefore use a
+/// long window so the trip/reset unit tests are load-independent; the
+/// prod binary keeps the 60s window.
+#[cfg(test)]
+const LOGIN_WINDOW_SECS: u64 = 3600;
+#[cfg(not(test))]
+const LOGIN_WINDOW_SECS: u64 = WINDOW_MIN_SECS;
+
 /// One fixed-window bucket map for all auth endpoints.
 static AUTH_WINDOWS: OnceLock<Mutex<HashMap<String, (u32, std::time::Instant)>>> = OnceLock::new();
 
@@ -360,14 +371,15 @@ fn login_ip_key(ip: &str) -> String {
 
 /// Record ONE failed login against both login buckets. Returns `true`
 /// when still under both limits (caller answers 401), `false` when a
-/// bucket just tripped (caller answers 429).
+/// bucket just tripped (caller answers 429). The window is
+/// `LOGIN_WINDOW_SECS` (test builds use a long window; see its docs).
 fn note_login_failure(ip: &str, username_raw: &str) -> bool {
     let ok_acct = throttle_check(
         &login_account_key(ip, username_raw),
         LOGIN_PER_ACCOUNT_LIMIT,
-        WINDOW_MIN_SECS,
+        LOGIN_WINDOW_SECS,
     );
-    let ok_ip = throttle_check(&login_ip_key(ip), LOGIN_PER_IP_LIMIT, WINDOW_MIN_SECS);
+    let ok_ip = throttle_check(&login_ip_key(ip), LOGIN_PER_IP_LIMIT, LOGIN_WINDOW_SECS);
     ok_acct && ok_ip
 }
 
@@ -1771,6 +1783,9 @@ mod tests {
     #[tokio::test]
     async fn login_failures_trip_throttle() {
         // 10 rapid wrong-password logins stay 401; the 11th trips 429.
+        // Load-independent: slow bcrypt logins span tens of seconds, but
+        // test builds use the long LOGIN_WINDOW_SECS so the window cannot
+        // expire mid-test (prod keeps the 60s window).
         let admin = admin_token().await;
         let username = uniq("flock");
         create_user(&admin, &username, "Secret123!", None).await;
@@ -1797,7 +1812,8 @@ mod tests {
     #[tokio::test]
     async fn login_success_resets_failure_counter() {
         // 9 failures, then a success clears the counter: the next failure
-        // (11th attempt overall) is 401, not 429.
+        // (11th attempt overall) is 401, not 429. Load-independent per the
+        // LOGIN_WINDOW_SECS note on `login_failures_trip_throttle`.
         let admin = admin_token().await;
         let username = uniq("freset");
         create_user(&admin, &username, "Secret123!", None).await;
