@@ -1288,11 +1288,13 @@ async fn mfa_verify_handler(
     let claims = match pbx_core::auth::decode_test_token(&body.mfa_token) {
         Ok(c) => c,
         Err(_) => {
+            crate::metrics::record_login_rejection("mfa_verify", &client);
             tracing::warn!(client = %client, "mfa verify rejected: bad token");
             return StatusCode::UNAUTHORIZED.into_response();
         }
     };
     if !pbx_core::auth::is_mfa_pending(&claims) {
+        crate::metrics::record_login_rejection(&claims.sub, &client);
         tracing::warn!(client = %client, "mfa verify rejected: not a challenge token");
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1300,6 +1302,7 @@ async fn mfa_verify_handler(
         claims.sub.parse::<uuid::Uuid>(),
         claims.domain_id.parse::<uuid::Uuid>(),
     ) else {
+        crate::metrics::record_login_rejection(&claims.sub, &client);
         tracing::warn!(client = %client, "mfa verify rejected: bad subject");
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -1316,6 +1319,7 @@ async fn mfa_verify_handler(
     let user = match user {
         Some(u) if u.enabled && pbx_core::mfa::verify_current(&secret, &body.code) => u,
         _ => {
+            crate::metrics::record_login_rejection(&user_id.to_string(), &client);
             tracing::warn!(user_id = %user_id, client = %client, "mfa verify rejected");
             return StatusCode::UNAUTHORIZED.into_response();
         }

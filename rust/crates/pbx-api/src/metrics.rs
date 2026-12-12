@@ -20,10 +20,12 @@
 //! full 5xx tally. Full coverage needs one line in the final-response layer
 //! (`request_log_middleware` in lib.rs — cross-track, not T7-owned):
 //! `crate::metrics::record_http_status(res.status().as_u16());`
-//! Likewise `pbx_login_rejected_total` counts *recorded* rejections; A4's
-//! throttle path (auth.rs, not T7-owned) is not yet wired to
-//! `record_login_rejection`. Dashboard alerts must treat both as lower
-//! bounds until those one-line wirings land.
+//! Likewise `pbx_login_rejected_total` counts *recorded* rejections: A4's
+//! login + mfa_verify paths (auth.rs `login_rejected`, `throttled`, and the
+//! `mfa_verify` handler 401s) feed `record_login_rejection`, so the series
+//! is wired — but reset-abuse trips are excluded by design, so dashboard
+//! alerts must still treat it as a lower bound (as with the 5xx series
+//! until its middleware hook lands).
 
 use axum::{http::StatusCode, response::IntoResponse, Extension, Json, Router};
 use sea_orm::TransactionTrait;
@@ -199,7 +201,7 @@ async fn metrics_text() -> impl IntoResponse {
          # HELP pbx_http_5xx_total Total recorded HTTP 5xx from owned 503 choke points (lower bound until middleware wiring lands).\n\
          # TYPE pbx_http_5xx_total counter\n\
          pbx_http_5xx_total {}\n\
-         # HELP pbx_login_rejected_total Total recorded rejected logins (A4 throttle wiring pending; lower bound).\n\
+         # HELP pbx_login_rejected_total Total recorded rejected logins (login + mfa_verify rejections; reset abuse excluded by design).\n\
          # TYPE pbx_login_rejected_total counter\n\
          pbx_login_rejected_total {}\n\
          # HELP process_uptime_secs API process uptime in seconds.\n\

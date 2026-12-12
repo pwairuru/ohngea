@@ -116,13 +116,12 @@ rotate quarterly and on any staff/API-host change.
 Deploying the secret-defaults + token-isolation release is a flag day for
 credentials — plan a maintenance window:
 
-- **Access tokens: forced re-login.** Session decoders now require
-  `aud = "access"` (jsonwebtoken 11 rejects tokens carrying an unexpected
-  or missing audience once an expected audience is configured). Tokens
-  minted before the upgrade carry no `aud` and fail closed → every user
-  re-logins. Rotating `JWT_SECRET` at upgrade (required — release refuses
-  `test-secret` / `dev-secret-change` / `CHANGE_ME`) invalidates them
-  anyway.
+- **Access tokens: forced re-login.** Session decoders enforce
+  `aud = "access"`, but a missing `aud` passes validation and serde-defaults
+  to `"access"` (jsonwebtoken 11 only checks `aud` when present) — so
+  pre-upgrade tokens still decode on this check. The forced re-login comes
+  from the required `JWT_SECRET` rotation (release refuses `test-secret` /
+  `dev-secret-change` / `CHANGE_ME`), which invalidates them anyway.
 - **Password-reset links: re-request.** Reset decoders require
   `purpose = "password-reset"` AND `aud = "password-reset"`; pre-upgrade
   links (no `aud`) fail closed. Users with an in-flight link must request
