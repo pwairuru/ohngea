@@ -3150,8 +3150,14 @@ pub async fn backfill_remaining_records<C: sea_orm::ConnectionTrait>(
                         out.skipped += 1;
                         continue;
                     };
+                    // Entity PK is UUID (postgres uuid column); staging ids
+                    // are strings — skip unparseable rows instead of 500ing.
+                    let Ok(key) = row.id.parse::<uuid::Uuid>() else {
+                        out.skipped += 1;
+                        continue;
+                    };
                     let am = access_controls::ActiveModel {
-                        access_control_uuid: Set(row.id.clone()),
+                        access_control_uuid: Set(key),
                         domain_id: Set(row.domain_id),
                         access_control_name: Set(name),
                         access_control_default: Set(jstr(&data, &["access_control_default"])
@@ -3163,7 +3169,7 @@ pub async fn backfill_remaining_records<C: sea_orm::ConnectionTrait>(
                         created_at: Set(now),
                         updated_at: Set(now),
                     };
-                    if access_controls::Entity::find_by_id(row.id.clone())
+                    if access_controls::Entity::find_by_id(key)
                         .one(db)
                         .await?
                         .is_some()

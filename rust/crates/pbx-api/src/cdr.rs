@@ -268,9 +268,9 @@ async fn store_row_ext(
     if pbx_db::set_tenant(&txn, &domain.to_string()).await.is_err() {
         return crate::routing_db::new_uuid();
     }
-    let id = crate::routing_db::new_uuid();
+    let id = uuid::Uuid::now_v7();
     let am = cdr::ActiveModel {
-        cdr_uuid: Set(id.clone()),
+        cdr_uuid: Set(id),
         domain_id: Set(domain),
         caller_id_number: Set(caller),
         caller_id_name: Set(ext.caller_id_name),
@@ -305,7 +305,7 @@ async fn store_row_ext(
     match am.insert(&txn).await {
         Ok(_) => {
             let _ = txn.commit().await;
-            id
+            id.to_string()
         }
         Err(_) => crate::routing_db::new_uuid(),
     }
@@ -635,10 +635,10 @@ async fn get_cdr(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let row = cdr::Entity::find_by_id(cdr_uuid)
-        .one(db)
-        .await
-        .unwrap_or(None);
+    let row = match cdr_uuid.parse::<uuid::Uuid>() {
+        Ok(key) => cdr::Entity::find_by_id(key).one(db).await.unwrap_or(None),
+        Err(_) => None,
+    };
     match row {
         Some(r) if r.domain_id == domain => (
             StatusCode::OK,
@@ -806,7 +806,7 @@ pub fn extension_summary(rows: &[(String, Option<i32>)]) -> serde_json::Value {
 
 fn row_to_export(r: &cdr::Model) -> CdrExportRow {
     CdrExportRow {
-        cdr_uuid: r.cdr_uuid.clone(),
+        cdr_uuid: r.cdr_uuid.to_string(),
         caller_id_number: r.caller_id_number.clone(),
         caller_id_name: r.caller_id_name.clone(),
         destination_number: r.destination_number.clone(),
@@ -984,7 +984,7 @@ async fn archive_cdr(
             continue;
         }
         let am = pbx_db::entities::cdr_archive::ActiveModel {
-            cdr_uuid: Set(r.cdr_uuid.clone()),
+            cdr_uuid: Set(r.cdr_uuid),
             domain_id: Set(r.domain_id),
             caller_id_number: Set(r.caller_id_number.clone()),
             caller_id_name: Set(r.caller_id_name.clone()),
@@ -1026,7 +1026,7 @@ async fn archive_cdr(
         use sea_orm::ActiveModelTrait;
         if am.insert(db).await.is_ok() {
             use sea_orm::EntityTrait;
-            let _ = cdr::Entity::delete_by_id(r.cdr_uuid.clone()).exec(db).await;
+            let _ = cdr::Entity::delete_by_id(r.cdr_uuid).exec(db).await;
             archived += 1;
         }
     }

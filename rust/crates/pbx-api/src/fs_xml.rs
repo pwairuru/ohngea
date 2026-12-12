@@ -1197,7 +1197,7 @@ async fn serve_acl_conf() -> String {
         let nodes = pbx_db::entities::access_control_nodes::Entity::find()
             .filter(
                 pbx_db::entities::access_control_nodes::Column::AccessControlUuid
-                    .eq(a.access_control_uuid.clone()),
+                    .eq(a.access_control_uuid),
             )
             .all(db)
             .await

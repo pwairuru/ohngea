@@ -12,7 +12,7 @@ use uuid::Uuid;
 #[sea_orm(table_name = "cdr")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub cdr_uuid: String,
+    pub cdr_uuid: Uuid,
     pub domain_id: Uuid,
     pub caller_id_number: Option<String>,
     pub caller_id_name: Option<String>,

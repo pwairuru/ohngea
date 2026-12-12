@@ -9,7 +9,7 @@ use uuid::Uuid;
 #[sea_orm(table_name = "access_controls")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub access_control_uuid: String,
+    pub access_control_uuid: Uuid,
     pub domain_id: Uuid,
     pub access_control_name: String,
     pub access_control_default: String,

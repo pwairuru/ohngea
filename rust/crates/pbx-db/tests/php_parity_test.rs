@@ -159,7 +159,7 @@ async fn missing_tables_crud_roundtrip() {
     .unwrap();
     // cdr with new PHP fields
     cdr::Entity::insert(cdr::ActiveModel {
-        cdr_uuid: Set(uuid::Uuid::now_v7().to_string()),
+        cdr_uuid: Set(uuid::Uuid::now_v7()),
         domain_id: Set(domain),
         caller_id_number: Set(Some("1001".to_owned())),
         caller_id_name: Set(None),

@@ -8,8 +8,8 @@ use uuid::Uuid;
 #[sea_orm(table_name = "access_control_nodes")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub access_control_node_uuid: String,
-    pub access_control_uuid: String,
+    pub access_control_node_uuid: Uuid,
+    pub access_control_uuid: Uuid,
     pub domain_id: Uuid,
     pub node_type: String,
     pub node_cidr: String,

@@ -128,5 +128,27 @@ services:
       rust-api:
         condition: service_started
 
+  # Live-C SIP actor (Task 1): two auto-answer UAs (1001/1002, password
+  # 1234) that REGISTER against `freeswitch:5060` (internal profile, any
+  # tenant domain via mod_xml_curl) and answer bridged INVITEs with 200 OK
+  # + PCMU SDP. No host ports: SIP/RTP stay on the compose network.
+  # Boot with: `docker compose -f rust/live-compose.yml up -d sipp`
+  # (the B suite never starts it; the C test fails loudly without regs).
+  sipp:
+    # Community sipp build (3.5.1), pinned 2026-12-12. Scenarios live in
+    # `./tests/sipp/` (bind mount — no image rebuild to tweak them).
+    image: ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a
+    depends_on:
+      freeswitch:
+        condition: service_started
+    environment:
+      FS_HOST: freeswitch
+      FS_PORT: 5060
+    volumes:
+      # Root-relative (parent of this file's directory): single-file
+      # `docker compose -f rust/live-compose.yml` resolves against `rust/`.
+      - ./tests/sipp:/scenarios:ro
+    entrypoint: ["/bin/sh", "/scenarios/sipp-entrypoint.sh"]
+
 volumes:
   live-b-pgdata:

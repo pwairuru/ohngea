@@ -58,7 +58,7 @@ async fn create_acl(
     let domain = tenant_domain(db, &claims).await;
     let now = crate::routing_db::now();
     let am = access_controls::ActiveModel {
-        access_control_uuid: Set(crate::routing_db::new_uuid()),
+        access_control_uuid: Set(uuid::Uuid::now_v7()),
         domain_id: Set(domain),
         access_control_name: Set(name),
         access_control_default: Set(
@@ -106,7 +106,8 @@ async fn scoped_acl(
     domain: uuid::Uuid,
     id: &str,
 ) -> Option<access_controls::Model> {
-    match access_controls::Entity::find_by_id(id.to_owned())
+    let key: uuid::Uuid = id.parse().ok()?;
+    match access_controls::Entity::find_by_id(key)
         .one(db)
         .await
         .unwrap_or(None)
@@ -235,9 +236,16 @@ async fn create_acl_node(
         return unprocessable("node_type and node_cidr required").into_response();
     };
     let now = crate::routing_db::now();
+    let Ok(parent) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
     let am = access_control_nodes::ActiveModel {
-        access_control_node_uuid: Set(crate::routing_db::new_uuid()),
-        access_control_uuid: Set(id.clone()),
+        access_control_node_uuid: Set(uuid::Uuid::now_v7()),
+        access_control_uuid: Set(parent),
         domain_id: Set(domain),
         node_type: Set(node_type),
         node_cidr: Set(cidr),
@@ -277,8 +285,15 @@ async fn list_acl_nodes(
         )
             .into_response();
     }
+    let Ok(parent) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
     let rows = access_control_nodes::Entity::find()
-        .filter(access_control_nodes::Column::AccessControlUuid.eq(id))
+        .filter(access_control_nodes::Column::AccessControlUuid.eq(parent))
         .all(db)
         .await
         .unwrap_or_default();
@@ -303,11 +318,21 @@ async fn delete_acl_node(
         )
             .into_response();
     }
-    let hit = access_control_nodes::Entity::find_by_id(node)
+    let (Ok(parent), Ok(key)) = (
+        id.parse::<uuid::Uuid>(),
+        node.parse::<uuid::Uuid>(),
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    let hit = access_control_nodes::Entity::find_by_id(key)
         .one(db)
         .await
         .unwrap_or(None)
-        .filter(|n| n.access_control_uuid == id);
+        .filter(|n| n.access_control_uuid == parent);
     match hit {
         Some(n) => {
             let am: access_control_nodes::ActiveModel = n.into();
