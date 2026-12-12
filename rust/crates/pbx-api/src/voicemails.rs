@@ -122,6 +122,101 @@ async fn vm_or_404(
         .unwrap_or(None)
 }
 
+/// A5 voicemail-lifecycle helpers (extensions.rs follow-up wiring lives here
+/// because extensions.rs is owned by another track).
+///
+/// - [`mailbox_exists`] — duplicate probe for the API layer (create_vm 409).
+/// - [`is_unique_violation`] — maps the M2 `UNIQUE(domain_id, voicemail_id)`
+///   race loser (concurrent twin insert) to 409 instead of 500.
+/// - [`sync_mailbox_id_for_extension_rename`] — rename/alias sync for the
+///   extensions.rs follow-up: moves the mailbox row to the new number.
+///
+/// NOTE: A2 owns the PIN rotate arm — it is deliberately NOT implemented
+/// here (see A5 report for the boundary).
+pub async fn mailbox_exists(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+    mailbox: &str,
+) -> bool {
+    voicemails::Entity::find()
+        .filter(voicemails::Column::DomainId.eq(domain))
+        .filter(voicemails::Column::VoicemailId.eq(mailbox.to_owned()))
+        .one(db)
+        .await
+        .unwrap_or(None)
+        .is_some()
+}
+
+/// True when `e` is the M2 unique-backstop firing (concurrent twin insert).
+/// Both Postgres (`duplicate key value violates unique constraint`) and
+/// sqlite (`UNIQUE constraint failed`) surface through these substrings.
+pub fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
+    let s = e.to_string().to_lowercase();
+    s.contains("unique") || s.contains("duplicate")
+}
+
+/// Outcome of [`sync_mailbox_id_for_extension_rename`] so the future
+/// extensions.rs wiring can answer 404 (source absent) vs 409 (target taken)
+/// without re-probing.
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // A5: exported for the extensions.rs follow-up wiring.
+pub enum MailboxRenameOutcome {
+    Renamed,
+    SourceMissing,
+    TargetExists,
+}
+
+/// Rename/alias sync helper (exported for the extensions.rs follow-up; not
+/// yet wired — extensions.rs is off-limits to this track). Moves the mailbox
+/// row `(domain, old_mailbox)` to `(domain, new_mailbox)`, leaving the UUID
+/// (and its greetings/messages/options children) intact.
+#[allow(dead_code)] // A5: exported for the extensions.rs follow-up wiring.
+pub async fn sync_mailbox_id_for_extension_rename(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+    old_mailbox: &str,
+    new_mailbox: &str,
+) -> Result<MailboxRenameOutcome, sea_orm::DbErr> {
+    let old = old_mailbox.trim().to_owned();
+    let new = new_mailbox.trim().to_owned();
+    if old == new {
+        let found = voicemails::Entity::find()
+            .filter(voicemails::Column::DomainId.eq(domain))
+            .filter(voicemails::Column::VoicemailId.eq(old))
+            .one(db)
+            .await?;
+        return Ok(if found.is_some() {
+            MailboxRenameOutcome::Renamed
+        } else {
+            MailboxRenameOutcome::SourceMissing
+        });
+    }
+    let target = voicemails::Entity::find()
+        .filter(voicemails::Column::DomainId.eq(domain))
+        .filter(voicemails::Column::VoicemailId.eq(new.clone()))
+        .one(db)
+        .await?;
+    if target.is_some() {
+        return Ok(MailboxRenameOutcome::TargetExists);
+    }
+    let Some(src) = voicemails::Entity::find()
+        .filter(voicemails::Column::DomainId.eq(domain))
+        .filter(voicemails::Column::VoicemailId.eq(old))
+        .one(db)
+        .await?
+    else {
+        return Ok(MailboxRenameOutcome::SourceMissing);
+    };
+    let mut am: voicemails::ActiveModel = src.into();
+    am.voicemail_id = Set(new);
+    am.updated_at = Set(crate::routing_db::now());
+    match am.update(db).await {
+        Ok(_) => Ok(MailboxRenameOutcome::Renamed),
+        Err(e) if is_unique_violation(&e) => Ok(MailboxRenameOutcome::TargetExists),
+        Err(e) => Err(e),
+    }
+}
+
 #[tracing::instrument(skip(payload))]
 async fn create_vm(
     Extension(claims): Extension<pbx_core::auth::Claims>,
@@ -147,12 +242,23 @@ async fn create_vm(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
+    let mailbox = payload.voicemail_id.trim().to_owned();
+    // A5 lifecycle: one mailbox per (domain, voicemail_id) — the M2 unique
+    // index is the backstop, this probe turns the common case into 409.
+    if mailbox_exists(db, domain, &mailbox).await {
+        tracing::warn!("vm create rejected: voicemail_id already exists");
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail": "voicemail_id already exists"})),
+        )
+            .into_response();
+    }
     let id = uuid::Uuid::now_v7();
     let now = crate::routing_db::now();
     let am = voicemails::ActiveModel {
         voicemail_uuid: Set(id),
         domain_id: Set(Some(domain)),
-        voicemail_id: Set(payload.voicemail_id.trim().to_owned()),
+        voicemail_id: Set(mailbox),
         voicemail_password: Set(payload.voicemail_password),
         enabled: Set(payload.enabled.unwrap_or(true)),
         description: Set(payload.description.clone()),
@@ -176,7 +282,17 @@ async fn create_vm(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    if am.insert(db).await.is_err() {
+    if let Err(e) = am.insert(db).await {
+        // M2 backstop: concurrent twin inserts lose here — answer 409
+        // instead of 500 so twins fail loudly, never silently.
+        if is_unique_violation(&e) {
+            tracing::warn!("vm create rejected: voicemail_id already exists (race)");
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"detail": "voicemail_id already exists"})),
+            )
+                .into_response();
+        }
         tracing::error!("vm insert failed");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

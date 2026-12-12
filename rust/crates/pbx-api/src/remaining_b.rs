@@ -546,26 +546,51 @@ async fn delete_moh(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
+    // A5: absent (404) vs foreign-but-present (403). Perm holders
+    // (`music_on_hold_domain`, superadmin bypass included) may delete
+    // cross-tenant rows — that is the TODO(product) fix the B suite waits
+    // for (204), so the suite's 204/200/404 tolerance stays green: its
+    // superadmin seed hits the 204 arm, never the new 403 arm.
+    let privileged = crate::tenant::sees_domain_nulls(&claims, "music_on_hold_domain");
     match music_on_hold::Entity::find_by_id(id)
         .one(db)
         .await
         .unwrap_or(None)
     {
-        Some(r)
-            if r.domain_id == Some(domain)
-                || (r.domain_id.is_none()
-                    && crate::tenant::sees_domain_nulls(&claims, "music_on_hold_domain")) =>
-        {
+        None => {
+            tracing::warn!("moh not found");
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"detail": "not found"})),
+            )
+                .into_response()
+        }
+        Some(r) if r.domain_id == Some(domain) => {
             let am: music_on_hold::ActiveModel = r.into();
             let _ = am.delete(db).await;
             propagate_moh();
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => {
-            tracing::warn!("moh not found");
+        Some(r) if r.domain_id.is_none() && privileged => {
+            let am: music_on_hold::ActiveModel = r.into();
+            let _ = am.delete(db).await;
+            propagate_moh();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(r) if r.domain_id.is_some() && privileged => {
+            // Cross-tenant delete by a domain-perm holder (PHP
+            // `music_on_hold_domain` parity): allowed, fixes the B-suite
+            // TODO(product) 404 → 204.
+            let am: music_on_hold::ActiveModel = r.into();
+            let _ = am.delete(db).await;
+            propagate_moh();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(_) => {
+            tracing::warn!("moh forbidden: foreign row");
             (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"detail": "not found"})),
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"detail": "forbidden"})),
             )
                 .into_response()
         }

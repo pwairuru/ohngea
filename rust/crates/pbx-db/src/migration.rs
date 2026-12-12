@@ -17,7 +17,10 @@ pub struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(M20260101_000001PgParity)]
+        vec![
+            Box::new(M20260101_000001PgParity),
+            Box::new(M20261212_000002VoicemailUnique),
+        ]
     }
 }
 
@@ -26,6 +29,41 @@ struct M20260101_000001PgParity;
 impl MigrationName for M20260101_000001PgParity {
     fn name(&self) -> &str {
         "m20260101_000001_pg_parity"
+    }
+}
+
+/// A5 M2 backstop: one mailbox per `(domain_id, voicemail_id)`.
+///
+/// IF NOT EXISTS only — idempotent across restarts and concurrent
+/// migrators (the loser collapses to the existing index via the
+/// savepoint-guarded `best_effort` below, matching this file's conventions).
+/// Pre-existing twin rows keep the old shape (best-effort, never fails boot);
+/// the `create_vm` 409 probe still guards them at the API layer.
+struct M20261212_000002VoicemailUnique;
+
+impl MigrationName for M20261212_000002VoicemailUnique {
+    fn name(&self) -> &str {
+        "m20261212_000002_voicemail_unique"
+    }
+}
+
+const M2_VOICEMAIL_UNIQUE_INDEX: &str =
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_voicemails_domain_voicemail_id ON voicemails (domain_id, voicemail_id)";
+
+#[async_trait::async_trait]
+impl MigrationTrait for M20261212_000002VoicemailUnique {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        best_effort(conn, M2_VOICEMAIL_UNIQUE_INDEX).await;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let conn = manager.get_connection();
+        let _ = conn
+            .execute_unprepared("DROP INDEX IF EXISTS ix_voicemails_domain_voicemail_id")
+            .await;
+        Ok(())
     }
 }
 
