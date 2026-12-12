@@ -384,6 +384,18 @@ fn norm_mwi_account(v: Option<String>, domain: &str) -> Option<String> {
     }
 }
 
+/// FS directory compat-shim fallback (`fs_xml::single_user_document`):
+/// pre-domain rows carry the requested domain label in `dial_string`, and
+/// the shim resolves `extension + dial_string == requested domain`. Every
+/// create path populates `dial_string` with the domain label when the
+/// caller did not explicitly set one (removed by `fadb8f6`, restored here);
+/// otherwise newly created extensions resolve to empty-password shells in
+/// per-user directory fetches. Copy clones the source row, so it inherits
+/// the (already populated) value and needs no fallback.
+fn effective_dial_string(explicit: Option<String>, domain_label: &str) -> Option<String> {
+    explicit.or_else(|| Some(domain_label.to_owned()))
+}
+
 /// PHP `extension_edit.php` parity: `$limit = $settings->get('limit',
 /// 'extensions')` — block adds at the cap, clamp `range` to the remainder.
 /// Settings cascade: domain row first, then the global default row.
@@ -698,7 +710,10 @@ async fn create_extension(
         sip_bypass_media: Set(payload.sip_bypass_media.clone()),
         absolute_codec_string: Set(payload.absolute_codec_string.clone()),
         force_ping: Set(payload.force_ping.unwrap_or(false)),
-        dial_string: Set(payload.dial_string.clone()),
+        dial_string: Set(effective_dial_string(
+            payload.dial_string.clone(),
+            &domain_str,
+        )),
         do_not_disturb: Set(payload.do_not_disturb.unwrap_or(false)),
         forward_all_destination: Set(payload.forward_all_destination.clone()),
         forward_all_enabled: Set(payload.forward_all_enabled.unwrap_or(false)),
@@ -791,7 +806,7 @@ async fn create_extension(
             sip_bypass_media: payload.sip_bypass_media.clone(),
             absolute_codec_string: payload.absolute_codec_string.clone(),
             force_ping: payload.force_ping.unwrap_or(false),
-            dial_string: payload.dial_string.clone(),
+            dial_string: effective_dial_string(payload.dial_string.clone(), &domain_str),
             do_not_disturb: payload.do_not_disturb.unwrap_or(false),
             forward_all_destination: payload.forward_all_destination.clone(),
             forward_all_enabled: payload.forward_all_enabled.unwrap_or(false),
@@ -1449,7 +1464,10 @@ async fn batch_create_extensions(
             sip_bypass_media: Set(item.sip_bypass_media.clone()),
             absolute_codec_string: Set(item.absolute_codec_string.clone()),
             force_ping: Set(item.force_ping.unwrap_or(false)),
-            dial_string: Set(item.dial_string.clone()),
+            dial_string: Set(effective_dial_string(
+                item.dial_string.clone(),
+                &claims.domain_id,
+            )),
             do_not_disturb: Set(item.do_not_disturb.unwrap_or(false)),
             forward_all_destination: Set(item.forward_all_destination.clone()),
             forward_all_enabled: Set(item.forward_all_enabled.unwrap_or(false)),
@@ -1763,7 +1781,10 @@ async fn import_extensions(
             sip_bypass_media: Set(item.sip_bypass_media.clone()),
             absolute_codec_string: Set(item.absolute_codec_string.clone()),
             force_ping: Set(item.force_ping.unwrap_or(false)),
-            dial_string: Set(item.dial_string.clone()),
+            dial_string: Set(effective_dial_string(
+                item.dial_string.clone(),
+                &claims.domain_id,
+            )),
             do_not_disturb: Set(item.do_not_disturb.unwrap_or(false)),
             forward_all_destination: Set(item.forward_all_destination.clone()),
             forward_all_enabled: Set(item.forward_all_enabled.unwrap_or(false)),
@@ -1901,7 +1922,7 @@ pub fn extensions_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_patch, Extension};
+    use super::{apply_patch, effective_dial_string, Extension};
 
     fn test_extension() -> Extension {
         Extension {
@@ -1992,5 +2013,133 @@ mod tests {
             "read path must not emit `password`: {v}"
         );
         assert!(v.get("extension").is_some());
+    }
+
+    #[test]
+    fn dial_string_falls_back_to_domain_label_when_unset() {
+        // Regression (`fadb8f6` removal): create paths must populate
+        // `dial_string` with the domain label so the FS single-user
+        // directory shim (`extension + dial_string == requested domain`)
+        // resolves instead of returning an empty-password shell.
+        assert_eq!(
+            effective_dial_string(None, "xmltest.example.com"),
+            Some("xmltest.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn dial_string_explicit_value_is_preserved() {
+        // Only an unset `dial_string` gets the fallback; a caller-supplied
+        // dial-plan value (e.g. `extension_parity_test`'s
+        // `{leg_timeout=45}user/7101`) must survive untouched.
+        assert_eq!(
+            effective_dial_string(Some("{leg_timeout=45}user/7101".to_owned()), "example.com"),
+            Some("{leg_timeout=45}user/7101".to_owned())
+        );
+    }
+
+    // Handler-level pin of the telephony assertion: POST create with no
+    // `dial_string`, then the per-user directory fetch must resolve (user +
+    // password + domain present), not fall through to the bare shell.
+    #[tokio::test]
+    async fn create_populates_dial_string_so_directory_shim_resolves() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        async fn login_token() -> String {
+            let res = crate::test_app()
+                .oneshot(
+                    Request::post("/api/v1/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"username":"admin","password":"x"}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 16)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["access_token"].as_str().unwrap().to_string()
+        }
+
+        let token = login_token().await;
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ext = format!("8{:05}", n % 100000);
+        let domain = format!("a2shim{n}.example.com");
+
+        let res = crate::test_app()
+            .oneshot(
+                Request::post("/api/v1/extensions")
+                    .header("content-type", "application/json")
+                    .header(
+                        "authorization",
+                        format!("Bearer {token}").parse::<axum::http::HeaderValue>().unwrap(),
+                    )
+                    .body(Body::from(
+                        serde_json::json!({"extension": ext, "password": "a2-shim-pw", "domain": domain})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            status == StatusCode::CREATED || status == StatusCode::CONFLICT,
+            "seed {ext}: {status} {body}"
+        );
+        // The 201 echo must carry the populated dial_string (compat shim).
+        if status == StatusCode::CREATED {
+            assert_eq!(
+                body.get("dial_string").and_then(|v| v.as_str()),
+                Some(domain.as_str()),
+                "create must echo domain-label dial_string: {body}"
+            );
+        }
+
+        let res = crate::test_app()
+            .oneshot(
+                Request::get(format!(
+                    "/api/internal/freeswitch/xml?section=directory&key_value={ext}@{domain}"
+                ))
+                .header(
+                    "authorization",
+                    format!("Bearer {token}")
+                        .parse::<axum::http::HeaderValue>()
+                        .unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let xml = String::from_utf8_lossy(&bytes).to_string();
+        assert!(xml.contains(&ext), "directory must contain user: {xml}");
+        assert!(
+            xml.contains("a2-shim-pw"),
+            "directory must contain password (not empty shell): {xml}"
+        );
+        assert!(
+            xml.contains(&domain),
+            "directory must contain domain: {xml}"
+        );
     }
 }
