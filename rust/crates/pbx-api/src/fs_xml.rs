@@ -700,10 +700,17 @@ fn xml_escape(s: &str) -> String {
 /// Task 5: DB-backed `configuration:{section}` documents (PHP
 /// `switch.php` + Lua `xml_handler` parity). Unknown sections keep the
 /// IP-fallback shell from `build_configuration_xml`. Tenant-scoped
-/// sections return `None` when the tenant owns zero rows so the handler
-/// answers 404 (empty-doc deny) instead of serving an empty document —
-/// and a nil/unknown tenant never sees another tenant's rows.
-async fn render_configuration(key_value: &str, menu: &str, tenant: uuid::Uuid) -> Option<String> {
+/// sections return `None` when the scope owns zero rows so the handler
+/// answers 404 (empty-doc deny) instead of serving an empty document.
+///
+/// `tenant`: `Some(id)` scopes to that tenant (a nil/unknown tenant
+/// never sees another tenant's rows); `None` is the FS service identity
+/// (`is_fs_service`) and keeps the global view the switch needs to boot.
+async fn render_configuration(
+    key_value: &str,
+    menu: &str,
+    tenant: Option<uuid::Uuid>,
+) -> Option<String> {
     if key_value.contains("acl.conf") {
         return serve_acl_conf(tenant).await;
     }
@@ -726,6 +733,17 @@ async fn render_configuration(key_value: &str, menu: &str, tenant: uuid::Uuid) -
         return serve_local_stream_conf(tenant).await;
     }
     Some(pbx_fs::xml::build_configuration_xml(key_value, key_value))
+}
+
+/// FS service identity (the mod_xml_curl Basic path in
+/// `require_fs_or_tenant`): nil tenant + `*` perms. The switch fetches
+/// `configuration` sections with no domain in `key_value`, so it can
+/// never name a tenant — it keeps the global view (all tenants' rows).
+/// Tenant Bearer tokens stay scoped even when they carry `*` (a nil
+/// domain with anything less than `*` is still denied).
+fn is_fs_service(claims: &pbx_core::auth::Claims) -> bool {
+    claims.domain_id == uuid::Uuid::nil().to_string()
+        && claims.permissions.iter().any(|p| p == "*")
 }
 
 /// All domains as `{domain_id: domain_name}` (queue/agent `@domain`
@@ -796,17 +814,20 @@ fn gateway_to_input(r: &pbx_db::entities::gateways::Model) -> pbx_fs::config::Ga
     }
 }
 
-/// `sofia.conf` from this tenant's rows (never the fallback when rows
+/// `sofia.conf` from this scope's rows (never the fallback when rows
 /// exist): enabled, hostname-scoped profiles + their enabled settings,
-/// domains and enabled, profile/hostname/tenant-scoped gateways + enabled
-/// global settings. `None` when the tenant owns no profiles (empty-doc
-/// deny: the handler answers 404 instead of an empty document).
-async fn serve_sofia_conf(tenant: uuid::Uuid) -> Option<String> {
+/// domains and enabled, profile/hostname/scope-filtered gateways +
+/// enabled global settings. `None` when the scope owns no profiles
+/// (empty-doc deny: the handler answers 404 instead of an empty document).
+async fn serve_sofia_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
     let db = crate::routing_db::conn().await;
     let host = local_hostname();
-    let profiles = pbx_db::entities::sip_profiles::Entity::find()
-        .filter(pbx_db::entities::sip_profiles::Column::DomainId.eq(tenant))
+    let mut pq = pbx_db::entities::sip_profiles::Entity::find();
+    if let Some(t) = tenant {
+        pq = pq.filter(pbx_db::entities::sip_profiles::Column::DomainId.eq(t));
+    }
+    let profiles = pq
         .filter(pbx_db::entities::sip_profiles::Column::Enabled.eq(true))
         .filter(hostname_cond(
             pbx_db::entities::sip_profiles::Column::Hostname,
@@ -854,17 +875,21 @@ async fn serve_sofia_conf(tenant: uuid::Uuid) -> Option<String> {
                 )
             })
             .collect();
-        let gateways = pbx_db::entities::gateways::Entity::find()
+        let mut gq = pbx_db::entities::gateways::Entity::find()
             .filter(pbx_db::entities::gateways::Column::Profile.eq(p.name.clone()))
-            .filter(pbx_db::entities::gateways::Column::Enabled.eq(true))
-            .filter(
+            .filter(pbx_db::entities::gateways::Column::Enabled.eq(true));
+        if let Some(t) = tenant {
+            gq = gq.filter(
                 // Profile names are not tenant-unique: scope gateways to
                 // this tenant (global NULL-domain rows stay shared, like
-                // dialplan null-domain rows).
+                // dialplan null-domain rows). No filter for the FS service
+                // identity (global view).
                 sea_orm::Condition::any()
-                    .add(pbx_db::entities::gateways::Column::DomainId.eq(tenant))
+                    .add(pbx_db::entities::gateways::Column::DomainId.eq(t))
                     .add(pbx_db::entities::gateways::Column::DomainId.is_null()),
-            )
+            );
+        }
+        let gateways = gq
             .filter(hostname_cond(
                 pbx_db::entities::gateways::Column::Hostname,
                 &host,
@@ -908,14 +933,17 @@ async fn serve_sofia_conf(tenant: uuid::Uuid) -> Option<String> {
     ))
 }
 
-/// `vars.xml` body from this tenant's enabled rows (hostname scoping +
+/// `vars.xml` body from this scope's enabled rows (hostname scoping +
 /// `Provision` exclusion + `Exec-Set` mapping live in the builder).
 /// `None` when no `X-PRE-PROCESS` line renders (empty-doc deny).
-async fn serve_vars_xml(tenant: uuid::Uuid) -> Option<String> {
+async fn serve_vars_xml(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
-    let rows = pbx_db::entities::vars::Entity::find()
-        .filter(pbx_db::entities::vars::Column::DomainId.eq(tenant))
+    let mut vq = pbx_db::entities::vars::Entity::find();
+    if let Some(t) = tenant {
+        vq = vq.filter(pbx_db::entities::vars::Column::DomainId.eq(t));
+    }
+    let rows = vq
         .filter(pbx_db::entities::vars::Column::VarEnabled.eq(true))
         .all(db)
         .await
@@ -943,29 +971,25 @@ async fn serve_vars_xml(tenant: uuid::Uuid) -> Option<String> {
     }
 }
 
-/// `callcenter.conf` from this tenant's queues/agents/tiers + domain names
+/// `callcenter.conf` from this scope's queues/agents/tiers + domain names
 /// (PHP `save_call_center_xml` semantics: no enabled filter, matching the
 /// file writer and the Lua join which serve every row). `None` when the
-/// tenant owns zero rows (empty-doc deny).
-async fn serve_callcenter_conf(tenant: uuid::Uuid) -> Option<String> {
+/// scope owns zero rows (empty-doc deny).
+async fn serve_callcenter_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let names = domain_name_map(db).await;
-    let queues = pbx_db::entities::call_centers::Entity::find()
-        .filter(pbx_db::entities::call_centers::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    let agents = pbx_db::entities::call_center_agents::Entity::find()
-        .filter(pbx_db::entities::call_center_agents::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    let tiers = pbx_db::entities::call_center_tiers::Entity::find()
-        .filter(pbx_db::entities::call_center_tiers::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
+    let mut qq = pbx_db::entities::call_centers::Entity::find();
+    let mut aq = pbx_db::entities::call_center_agents::Entity::find();
+    let mut tq = pbx_db::entities::call_center_tiers::Entity::find();
+    if let Some(t) = tenant {
+        qq = qq.filter(pbx_db::entities::call_centers::Column::DomainId.eq(t));
+        aq = aq.filter(pbx_db::entities::call_center_agents::Column::DomainId.eq(t));
+        tq = tq.filter(pbx_db::entities::call_center_tiers::Column::DomainId.eq(t));
+    }
+    let queues = qq.all(db).await.unwrap_or_default();
+    let agents = aq.all(db).await.unwrap_or_default();
+    let tiers = tq.all(db).await.unwrap_or_default();
     if queues.is_empty() && agents.is_empty() && tiers.is_empty() {
         return None;
     }
@@ -1051,20 +1075,23 @@ async fn serve_callcenter_conf(tenant: uuid::Uuid) -> Option<String> {
     ))
 }
 
-/// `ivr.conf` for this tenant: one menu by `Menu-Name` uuid when given,
+/// `ivr.conf` for this scope: one menu by `Menu-Name` uuid when given,
 /// else every enabled menu, each with its enabled options in order.
-/// Global (NULL-domain) menus stay shared, like dialplan null-domain
-/// rows. `None` when no menu matches (empty-doc deny).
-async fn serve_ivr_conf(tenant: uuid::Uuid, menu_uuid: &str) -> Option<String> {
+/// Tenant scope keeps global (NULL-domain) menus shared, like dialplan
+/// null-domain rows; the FS service identity sees every menu.
+/// `None` when no menu matches (empty-doc deny).
+async fn serve_ivr_conf(tenant: Option<uuid::Uuid>, menu_uuid: &str) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
     let db = crate::routing_db::conn().await;
     let mut mq = pbx_db::entities::ivr_menus::Entity::find()
-        .filter(pbx_db::entities::ivr_menus::Column::Enabled.eq(true))
-        .filter(
+        .filter(pbx_db::entities::ivr_menus::Column::Enabled.eq(true));
+    if let Some(t) = tenant {
+        mq = mq.filter(
             sea_orm::Condition::any()
-                .add(pbx_db::entities::ivr_menus::Column::DomainId.eq(tenant))
+                .add(pbx_db::entities::ivr_menus::Column::DomainId.eq(t))
                 .add(pbx_db::entities::ivr_menus::Column::DomainId.is_null()),
         );
+    }
     if !menu_uuid.is_empty() {
         mq = mq.filter(pbx_db::entities::ivr_menus::Column::IvrMenuUuid.eq(menu_uuid.to_owned()));
     }
@@ -1131,18 +1158,21 @@ async fn serve_ivr_conf(tenant: uuid::Uuid, menu_uuid: &str) -> Option<String> {
     Some(pbx_fs::config::build_ivr_xml(&refs))
 }
 
-/// `conference.conf` from this tenant's enabled profiles/params +
-/// controls/details. `None` when the tenant owns zero rows (empty-doc
+/// `conference.conf` from this scope's enabled profiles/params +
+/// controls/details. `None` when the scope owns zero rows (empty-doc
 /// deny).
-async fn serve_conference_conf(tenant: uuid::Uuid) -> Option<String> {
+async fn serve_conference_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
-    let profiles = pbx_db::entities::conference_profiles::Entity::find()
-        .filter(pbx_db::entities::conference_profiles::Column::ProfileEnabled.eq(true))
-        .filter(pbx_db::entities::conference_profiles::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
+    let mut pq = pbx_db::entities::conference_profiles::Entity::find()
+        .filter(pbx_db::entities::conference_profiles::Column::ProfileEnabled.eq(true));
+    let mut cq = pbx_db::entities::conference_controls::Entity::find()
+        .filter(pbx_db::entities::conference_controls::Column::ControlEnabled.eq(true));
+    if let Some(t) = tenant {
+        pq = pq.filter(pbx_db::entities::conference_profiles::Column::DomainId.eq(t));
+        cq = cq.filter(pbx_db::entities::conference_controls::Column::DomainId.eq(t));
+    }
+    let profiles = pq.all(db).await.unwrap_or_default();
     let mut pinputs = Vec::with_capacity(profiles.len());
     for p in &profiles {
         let params = pbx_db::entities::conference_profile_params::Entity::find()
@@ -1169,12 +1199,7 @@ async fn serve_conference_conf(tenant: uuid::Uuid) -> Option<String> {
             params,
         });
     }
-    let controls = pbx_db::entities::conference_controls::Entity::find()
-        .filter(pbx_db::entities::conference_controls::Column::ControlEnabled.eq(true))
-        .filter(pbx_db::entities::conference_controls::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
+    let controls = cq.all(db).await.unwrap_or_default();
     let mut cinputs = Vec::with_capacity(controls.len());
     for c in &controls {
         let details = pbx_db::entities::conference_control_details::Entity::find()
@@ -1206,20 +1231,23 @@ async fn serve_conference_conf(tenant: uuid::Uuid) -> Option<String> {
     Some(pbx_fs::config::build_conference_xml(&pinputs, &cinputs))
 }
 
-/// `local_stream.conf` from this tenant's music-on-hold rows (Lua serves
+/// `local_stream.conf` from this scope's music-on-hold rows (Lua serves
 /// every row of the visible scope) with `domain/name[/rate]` directory
-/// names. Global (NULL-domain) rows stay shared, like dialplan
-/// null-domain rows. `None` when no row matches (empty-doc deny).
-async fn serve_local_stream_conf(tenant: uuid::Uuid) -> Option<String> {
+/// names. Tenant scope keeps global (NULL-domain) rows shared, like
+/// dialplan null-domain rows. `None` when no row matches (empty-doc deny).
+async fn serve_local_stream_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
     let db = crate::routing_db::conn().await;
     let names = domain_name_map(db).await;
-    let rows = pbx_db::entities::music_on_hold::Entity::find()
-        .filter(
+    let mut rq = pbx_db::entities::music_on_hold::Entity::find();
+    if let Some(t) = tenant {
+        rq = rq.filter(
             sea_orm::Condition::any()
-                .add(pbx_db::entities::music_on_hold::Column::DomainId.eq(tenant))
+                .add(pbx_db::entities::music_on_hold::Column::DomainId.eq(t))
                 .add(pbx_db::entities::music_on_hold::Column::DomainId.is_null()),
-        )
+        );
+    }
+    let rows = rq
         .order_by_asc(pbx_db::entities::music_on_hold::Column::MusicName)
         .all(db)
         .await
@@ -1250,32 +1278,36 @@ async fn serve_local_stream_conf(tenant: uuid::Uuid) -> Option<String> {
     Some(pbx_fs::config::build_local_stream_xml(&inputs))
 }
 
-/// `acl.conf` from this tenant's access_controls + nodes (Lua
+/// `acl.conf` from this scope's access_controls + nodes (Lua
 /// `acl.conf.lua` + Python `build_acl_xml` parity). Strict app-level
 /// tenant filter (the `SET LOCAL` RLS scoping above is a no-op outside a
-/// txn, and Basic-auth FS fetches mint a nil-UUID tenant): a nil/unknown
-/// tenant matches zero rows and gets 404, never another tenant's lists.
-/// `None` when the tenant owns zero lists (empty-doc deny).
-async fn serve_acl_conf(tenant: uuid::Uuid) -> Option<String> {
+/// txn, and Basic-auth FS fetches mint a nil-UUID tenant): `Some(id)`
+/// matches only that tenant's rows, and a tenant with zero lists gets
+/// 404 — never another tenant's lists. `None` is the FS service identity
+/// (global view for the switch).
+/// `None` return = the scope owns zero lists (empty-doc deny).
+async fn serve_acl_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let names = domain_name_map(db).await;
-    let acls = pbx_db::entities::access_controls::Entity::find()
-        .filter(pbx_db::entities::access_controls::Column::DomainId.eq(tenant))
-        .all(db)
-        .await
-        .unwrap_or_default();
+    let mut aq = pbx_db::entities::access_controls::Entity::find();
+    if let Some(t) = tenant {
+        aq = aq.filter(pbx_db::entities::access_controls::Column::DomainId.eq(t));
+    }
+    let acls = aq.all(db).await.unwrap_or_default();
     if acls.is_empty() {
         return None;
     }
     let mut out: Vec<(pbx_fs::config::AclInput, String)> = Vec::with_capacity(acls.len());
     for a in &acls {
-        let nodes = pbx_db::entities::access_control_nodes::Entity::find()
-            .filter(
-                pbx_db::entities::access_control_nodes::Column::AccessControlUuid
-                    .eq(a.access_control_uuid),
-            )
-            .filter(pbx_db::entities::access_control_nodes::Column::DomainId.eq(tenant))
+        let mut nq = pbx_db::entities::access_control_nodes::Entity::find().filter(
+            pbx_db::entities::access_control_nodes::Column::AccessControlUuid
+                .eq(a.access_control_uuid),
+        );
+        if let Some(t) = tenant {
+            nq = nq.filter(pbx_db::entities::access_control_nodes::Column::DomainId.eq(t));
+        }
+        let nodes = nq
             .all(db)
             .await
             .unwrap_or_default()
@@ -1461,16 +1493,29 @@ async fn fs_xml_handler(
             // per-menu `configuration:ivr.conf:{menu}:{tenant}`): a cached
             // doc for one tenant must never serve another. Tenant-last
             // keeps the `invalidate_key("configuration:{section}")` stem
-            // working (it also drops `stem:{suffix}` keys).
+            // working (it also drops `stem:{suffix}` keys). The FS service
+            // identity (global view) caches under the reserved `fs`
+            // suffix — never a tenant UUID, so tenant docs and the global
+            // doc can never share a key.
             let tenant = crate::routing_db::domain(&claims);
-            let key = if key_value.contains("ivr.conf") && !menu.is_empty() {
-                format!("configuration:{key_value}:{menu}:{tenant}")
+            let scope = if is_fs_service(&claims) {
+                None
             } else {
-                format!("configuration:{key_value}:{tenant}")
+                Some(tenant)
+            };
+            let suffix = if scope.is_none() {
+                "fs".to_owned()
+            } else {
+                tenant.to_string()
+            };
+            let key = if key_value.contains("ivr.conf") && !menu.is_empty() {
+                format!("configuration:{key_value}:{menu}:{suffix}")
+            } else {
+                format!("configuration:{key_value}:{suffix}")
             };
             let kv = key_value.clone();
             let doc = cached_or_render_optional(&key, || async move {
-                render_configuration(&kv, &menu, tenant).await
+                render_configuration(&kv, &menu, scope).await
             })
             .await;
             match doc {
@@ -1937,8 +1982,10 @@ mod dialplan_render_tests {
 /// `require_fs_or_tenant` → `decode_test_token`), so middleware-side
 /// token-shape churn can never turn them into false 401s. The handler is
 /// invoked with the exact claims each auth path mints (tenant UUID for
-/// Bearer, nil UUID for Basic), so tenant scoping, cache keys, and
-/// empty-doc deny are all exercised at handler level regardless.
+/// Bearer; nil UUID + `*` for the Basic FS service identity, nil + scoped
+/// perms for the denied case), so tenant scoping, the service global
+/// view, cache keys, and empty-doc deny are all exercised at handler
+/// level regardless.
 ///
 /// Isolation: every test mints fresh tenant UUIDs (real-UUID `domain_id`
 /// claims, so `routing_db::domain` parses them directly) and unique row
@@ -1951,13 +1998,14 @@ mod a3_tenant_scope_tests {
     use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
     /// Claims exactly as the auth paths mint them: Bearer carries the
-    /// tenant UUID; Basic (`require_fs_or_tenant` FS path) carries nil.
-    fn claims_for(domain: &uuid::Uuid) -> pbx_core::auth::Claims {
+    /// tenant UUID with its scoped perms; Basic (`require_fs_or_tenant`
+    /// FS path) carries nil with `*`.
+    fn claims_with(domain: &uuid::Uuid, perms: &[&str]) -> pbx_core::auth::Claims {
         pbx_core::auth::Claims {
             sub: "a3-test".to_owned(),
             domain_id: domain.to_string(),
             username: "a3".to_owned(),
-            permissions: vec!["*".to_owned()],
+            permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
             exp: 9_999_999_999,
             iat: 1_700_000_000,
             jti: None,
@@ -1965,7 +2013,11 @@ mod a3_tenant_scope_tests {
         }
     }
 
-    async fn get_conf(domain: &uuid::Uuid, key_value: &str) -> (StatusCode, String) {
+    fn claims_for(domain: &uuid::Uuid) -> pbx_core::auth::Claims {
+        claims_with(domain, &["*"])
+    }
+
+    async fn get_conf_as(claims: &pbx_core::auth::Claims, key_value: &str) -> (StatusCode, String) {
         let params: HashMap<String, String> = [
             ("section".to_owned(), "configuration".to_owned()),
             ("key_value".to_owned(), key_value.to_owned()),
@@ -1973,7 +2025,7 @@ mod a3_tenant_scope_tests {
         .into_iter()
         .collect();
         let resp = fs_xml_handler(
-            axum::Extension(claims_for(domain)),
+            axum::Extension(claims.clone()),
             axum::extract::Query(params),
             axum::body::Bytes::new(),
         )
@@ -1984,6 +2036,10 @@ mod a3_tenant_scope_tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn get_conf(domain: &uuid::Uuid, key_value: &str) -> (StatusCode, String) {
+        get_conf_as(&claims_for(domain), key_value).await
     }
 
     fn uniq(prefix: &str) -> String {
@@ -2094,17 +2150,69 @@ mod a3_tenant_scope_tests {
         );
         assert!(!xml.contains(&list_name), "no cross-tenant leak: {xml}");
 
-        // Nil-tenant Basic (mod_xml_curl path): the live repro — must not
-        // serve another tenant's e2e rows.
-        let (s, xml) = get_conf(&uuid::Uuid::nil(), "acl.conf").await;
+        // Nil tenant WITHOUT `*` is not the service identity: denied,
+        // never another tenant's rows.
+        let (s, xml) = get_conf_as(
+            &claims_with(&uuid::Uuid::nil(), &["acl_read"]),
+            "acl.conf",
+        )
+        .await;
         assert_eq!(
             s,
             StatusCode::NOT_FOUND,
-            "nil tenant denied, not 200-with-other-rows"
+            "nil tenant without * denied, not 200-with-other-rows"
         );
         assert!(!xml.contains(&list_name), "nil tenant sees no rows: {xml}");
 
+        // FS service identity (nil + `*`, the mod_xml_curl path): global
+        // view so the switch stays served — sees A's rows.
+        let (s, xml) = get_conf(&uuid::Uuid::nil(), "acl.conf").await;
+        assert_eq!(s, StatusCode::OK, "FS service keeps global view");
+        assert!(
+            xml.contains(&list_name) && xml.contains(cidr),
+            "service sees rows: {xml}"
+        );
+
         delete_acl(db, list_id, &node_ids).await;
+        invalidate_cache();
+    }
+
+    /// (4) Both ways: two tenants seed; the FS service identity sees both
+    /// lists (switch served) while each tenant sees only its own.
+    #[tokio::test]
+    async fn fs_service_sees_all_tenants_but_tenants_stay_scoped() {
+        invalidate_cache();
+        let db = crate::routing_db::conn().await;
+        let tenant_a = uuid::Uuid::now_v7();
+        let tenant_b = uuid::Uuid::now_v7();
+        ensure_domain(db, tenant_a, &uniq("a3domD")).await;
+        ensure_domain(db, tenant_b, &uniq("a3domE")).await;
+        let name_a = uniq("a3aclA");
+        let name_b = uniq("a3aclB");
+        let (list_a, nodes_a) =
+            seed_acl(db, tenant_a, &name_a, &[("allow", "10.10.0.0/16")]).await;
+        let (list_b, nodes_b) =
+            seed_acl(db, tenant_b, &name_b, &[("deny", "10.20.0.0/16")]).await;
+
+        let (s, xml) = get_conf(&uuid::Uuid::nil(), "acl.conf").await;
+        assert_eq!(s, StatusCode::OK, "service global view");
+        assert!(
+            xml.contains(&name_a) && xml.contains(&name_b),
+            "service sees both tenants: {xml}"
+        );
+
+        let (s, xml) = get_conf(&tenant_a, "acl.conf").await;
+        assert_eq!(s, StatusCode::OK, "tenant A served");
+        assert!(xml.contains(&name_a), "A sees own: {xml}");
+        assert!(!xml.contains(&name_b), "A must not see B: {xml}");
+
+        let (s, xml) = get_conf(&tenant_b, "acl.conf").await;
+        assert_eq!(s, StatusCode::OK, "tenant B served");
+        assert!(xml.contains(&name_b), "B sees own: {xml}");
+        assert!(!xml.contains(&name_a), "B must not see A: {xml}");
+
+        delete_acl(db, list_a, &nodes_a).await;
+        delete_acl(db, list_b, &nodes_b).await;
         invalidate_cache();
     }
 
