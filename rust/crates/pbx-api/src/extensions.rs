@@ -386,7 +386,10 @@ fn norm_mwi_account(v: Option<String>, domain: &str) -> Option<String> {
 /// PHP `extension_edit.php` parity: `$limit = $settings->get('limit',
 /// 'extensions')` — block adds at the cap, clamp `range` to the remainder.
 /// Settings cascade: domain row first, then the global default row.
-async fn extension_limit(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> Option<i64> {
+async fn extension_limit<C>(db: &C, domain: uuid::Uuid) -> Option<i64>
+where
+    C: sea_orm::ConnectionTrait,
+{
     use pbx_db::entities::{default_settings, domain_settings};
     if let Ok(Some(row)) = domain_settings::Entity::find()
         .filter(domain_settings::Column::DomainId.eq(domain))
@@ -416,7 +419,10 @@ async fn extension_limit(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -
     None
 }
 
-async fn count_extensions(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> u64 {
+async fn count_extensions<C>(db: &C, domain: uuid::Uuid) -> u64
+where
+    C: sea_orm::ConnectionTrait,
+{
     use sea_orm::PaginatorTrait;
     pbx_db::entities::extensions::Entity::find()
         .filter(pbx_db::entities::extensions::Column::DomainId.eq(domain))
@@ -427,10 +433,10 @@ async fn count_extensions(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) 
 
 /// 403 when the domain already holds `limit` extensions (PHP
 /// `message-maximum_extensions` guard).
-async fn over_limit(
-    db: &sea_orm::DatabaseConnection,
-    domain: uuid::Uuid,
-) -> Option<axum::Json<serde_json::Value>> {
+async fn over_limit<C>(db: &C, domain: uuid::Uuid) -> Option<axum::Json<serde_json::Value>>
+where
+    C: sea_orm::ConnectionTrait,
+{
     if let Some(limit) = extension_limit(db, domain).await {
         if count_extensions(db, domain).await >= limit.max(0) as u64 {
             return Some(axum::Json(serde_json::json!({
@@ -623,11 +629,13 @@ async fn create_extension(
     };
     // PHP `extension_edit.php` parity: refuse the add when the domain is at
     // its `limit.extensions` cap (`message-maximum_extensions`).
-    if let Some(limit) = extension_limit(db, domain_id).await {
+    // Limit reads ride the open txn: on the 1-connection sqlite pool a
+    // pool read here would wait out two 30s acquire timeouts (60s burns).
+    if let Some(limit) = extension_limit(&txn, domain_id).await {
         use sea_orm::PaginatorTrait;
         let total = pbx_db::entities::extensions::Entity::find()
             .filter(pbx_db::entities::extensions::Column::DomainId.eq(domain_id))
-            .count(db)
+            .count(&txn)
             .await
             .unwrap_or(0);
         if total >= limit.max(0) as u64 {
@@ -1319,12 +1327,13 @@ async fn batch_create_extensions(
         }
     };
     // PHP parity: clamp the run to the remaining domain cap.
+    // Reads ride the open txn (same 1-connection pool hazard as create).
     let mut remaining: Option<u64> = None;
-    if let Some(limit) = extension_limit(db, domain_id).await {
+    if let Some(limit) = extension_limit(&txn, domain_id).await {
         use sea_orm::PaginatorTrait;
         let total = pbx_db::entities::extensions::Entity::find()
             .filter(pbx_db::entities::extensions::Column::DomainId.eq(domain_id))
-            .count(db)
+            .count(&txn)
             .await
             .unwrap_or(0);
         let left = (limit.max(0) as u64).saturating_sub(total);
@@ -1681,7 +1690,7 @@ async fn import_extensions(
             errors.push(serde_json::json!({"row": i + 1, "error": msg}));
             continue;
         }
-        if over_limit(db, domain_id).await.is_some() {
+        if over_limit(&txn, domain_id).await.is_some() {
             errors.push(serde_json::json!({"row": i + 1, "error": "maximum extensions reached"}));
             continue;
         }

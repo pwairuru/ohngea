@@ -30,3 +30,64 @@ Suite binary (Task 2): `rust/crates/pbx-api/tests/live_fs_B_test.rs` (isolated d
 - EXPECTED-FAIL (Task 2 owns): `bash rust/tests/live_fs_B.sh` passes all
   waits (db healthy → api up → esl reachable) then stops at
   `error: no test target named 'live_fs_B_test'` — binary lands in Task 2.
+
+## 2026-12-12 — Task 2: B core suite (ext/dialplan/sofia-gw/vars/cdr) GREEN
+
+Suite: `rust/crates/pbx-api/tests/live_fs_B_test.rs`, `live_B_core`
+(`#[ignore]`, loud-fail). Isolated label `live-b.local`, per-fn DELETE.
+Final: `FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022 cargo test -p pbx-api
+--test live_fs_B_test -- --ignored --nocapture` → **ok, 1 passed, ~3.4s**
+(all 5 features; host ESL 8022, host API 8011).
+
+- RED (TDD): `error: no test target named 'live_fs_B_test'` before the file
+  existed — expected FAIL per brief Step 2.
+- FAIL (ext cleanup 404): seeded ext under a separate `domains` row
+  (`domain_id`) — but extension GET/PATCH/DELETE scope strictly to the
+  caller tenant (`find_extension_row` has no superadmin bypass), so the
+  admin token could not DELETE the cross-tenant row. Related: stub login
+  mints a static domain-`default` access token, so no scoped token exists.
+  Fix (test): seed under the caller tenant with `dial_string=live-b.local`;
+  `single_user_document` resolves `9001@live-b.local` via the compat shim
+  and same-tenant DELETE works. Follow-ups seeding other features under a
+  real domain row will hit the same wall — take the shim or add a scoped
+  test token.
+- FAIL (dialplan DELETE 500): `delete_dialplan` deleted the parent row
+  before its details — sqlite test schema has NO `ON DELETE CASCADE`
+  (pg migration does), so FK violation → 500. Fix (product,
+  `rust/crates/pbx-api/src/dialplans.rs`): delete details first, then the
+  parent — matches existing `delete_tc_dialplan` ordering; no-op on pg.
+- FAIL (cdr GET 404): Basic JSON import resolves the domain from payload
+  tags; plain-JSON fields are invisible to `find_tag`, so the row landed
+  under the nil tenant and the Bearer GET missed. Fix (test): import to
+  `/api/v1/cdr/import?key_value=call@default` — `fs_domain_id` resolves
+  the `default` row (stub login guarantees it) exactly like an xml_curl
+  hunt. 201 + `cdr_uuid`, GET polls `NORMAL_CLEARING billsec>=1`.
+- FAIL→FIX (product, perf): every extension POST burned exactly ~60s
+  (4/4 runs; reproduced offline, no FS involved). Root cause:
+  `create_extension` opens `tenant_txn` (holds the only connection of the
+  1-connection sqlite pool) then calls `extension_limit(db)` + `count(db)`
+  on the POOL → two sequential 30s sqlx acquire timeouts, swallowed by
+  `unwrap_or`. Same pattern in batch (`extension_limit`+`count`) and
+  import (`over_limit`) — and it fails parallel tests outright
+  (`txn failed: Failed to acquire connection from pool`). Fix
+  (`rust/crates/pbx-api/src/extensions.rs`): `extension_limit`,
+  `count_extensions`, `over_limit` now generic over `ConnectionTrait`
+  (like `upsert_linked_mailbox`); post-`begin` sites pass `&txn`.
+  Result: live suite 63s → 3.4s; `extension_parity_test` 61s+1 failure →
+  1s, 2 passed; `telephony_test` 485s/7-fail (stashed baseline) → ~5s.
+- PRE-EXISTING (not Task 2, left as-is): `telephony_test`
+  `fs_xml_served_from_db_state` (expects `s3cret-pw` in directory XML)
+  and `fs_directory_per_user_enriched_vars_and_scoped` (expects
+  `number-alias`) fail identically on the stashed baseline — their seeds
+  pass `domain` string with no domains row and no `dial_string`, so the
+  fetch only renders the fallback shell. Same shim fix as ext_B would
+  green them; owned by whoever owns those tests.
+- Product surface NOT changed: all handler request/response shapes
+  identical on pg (txn-scoped reads, details-first delete are no-ops
+  there); `cargo fmt --check` + `clippy -D warnings` clean.
+- Per-feature needles (all live-asserted): directory
+  `<user id="9001"` + `extension_uuid`; dialplan `bridge` action;
+  `sofia.conf` `<profile name="live-b-prof">` + lowercase gateway uuid +
+  live `sofia status` RUNNING; `vars.xml`
+  `<X-PRE-PROCESS cmd="set" data="live_b_var=live-b-val"`; CDR 201 +
+  `NORMAL_CLEARING`.

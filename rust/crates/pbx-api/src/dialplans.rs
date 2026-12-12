@@ -795,12 +795,15 @@ async fn delete_dialplan(
     };
     let am: pbx_db::entities::dialplans::ActiveModel = r.into();
     let doomed = uid;
+    // Details first: the sqlite test schema has no ON DELETE CASCADE
+    // (pg migration does), so parent-first violates the FK (500).
+    // Matches `delete_tc_dialplan` ordering; harmless on pg.
+    let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
+        .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(doomed))
+        .exec(&txn)
+        .await;
     match am.delete(&txn).await {
         Ok(_) => {
-            let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
-                .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(doomed))
-                .exec(&txn)
-                .await;
             let _ = txn.commit().await;
             propagate_dialplan();
             StatusCode::NO_CONTENT.into_response()
