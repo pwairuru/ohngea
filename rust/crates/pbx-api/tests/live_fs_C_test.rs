@@ -27,8 +27,19 @@ const USER_B: &str = "1002";
 const USER_PW: &str = "1234";
 const ADMIN_USER: &str = "admin";
 /// Fixed admin password for the disposable live stack (first bootstrap wins;
-/// re-runs reuse it; `down -v` resets).
+/// re-runs reuse it; `down -v` resets). Overridable via `LIVE_C_ADMIN_PW` so
+/// parallel suites/operators can share one secret.
 const ADMIN_PW: &str = "live-c-admin-pw";
+
+fn admin_pw() -> String {
+    std::env::var("LIVE_C_ADMIN_PW").unwrap_or_else(|_| ADMIN_PW.to_owned())
+}
+
+/// Per-process curl body file: the fixed `/tmp/...` path races when tests
+/// run in parallel; pid-suffix it.
+fn curl_body_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("opencode-live-c-body-{}.json", std::process::id()))
+}
 
 fn live_api_base() -> String {
     if let Ok(u) = std::env::var("LIVE_API_BASE") {
@@ -41,11 +52,12 @@ fn live_api_base() -> String {
 /// Minimal curl JSON helper: (http_status, parsed body or Null).
 fn curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -> (u16, serde_json::Value) {
     let mut cmd = Command::new("curl");
+    let body_path = curl_body_path();
     cmd.arg("-s")
         .arg("-m")
         .arg("15")
         .arg("-o")
-        .arg("/tmp/opencode-live-c-body.json")
+        .arg(&body_path)
         .arg("-w")
         .arg("%{http_code}")
         .arg("-X")
@@ -61,7 +73,7 @@ fn curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -
     cmd.arg(url);
     let out = cmd.output().expect("curl must be installed for live C tests");
     let status: u16 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
-    let raw = std::fs::read_to_string("/tmp/opencode-live-c-body.json").unwrap_or_default();
+    let raw = std::fs::read_to_string(&body_path).unwrap_or_default();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     (status, v)
 }
@@ -85,21 +97,46 @@ fn require_live_esl() -> pbx_fs::esl::RealEs {
     esl
 }
 
-/// Bootstrap the disposable live DB on first run (public endpoint, 409 once
-/// a user exists), then log in over HTTP. Returns a live Bearer token.
+/// Log in over HTTP against the disposable live DB, bootstrapping
+/// `live-b.local` + admin on first run (public endpoint, 409 once a user
+/// exists). Login-first probing: if our secret already works (re-run, or a
+/// sibling suite bootstrapped with the same `LIVE_C_ADMIN_PW`), no bootstrap
+/// call is made. Returns a live Bearer token.
 fn live_login(base: &str) -> String {
-    let (s, v) = curl_json(
+    let pw = admin_pw();
+    let payload = serde_json::json!({
+        "username": ADMIN_USER,
+        "password": pw,
+        "domain": LIVE_DOMAIN,
+    })
+    .to_string();
+    let login = || {
+        curl_json(
+            "POST",
+            &format!("{base}/api/v1/auth/login"),
+            None,
+            Some(&payload),
+        )
+    };
+    let (s, v) = login();
+    if s == 200 {
+        return v["access_token"]
+            .as_str()
+            .expect("login must return access_token")
+            .to_string();
+    }
+    let (s, st) = curl_json(
         "GET",
         &format!("{base}/api/v1/domains/bootstrap/status"),
         None,
         None,
     );
-    assert_eq!(s, 200, "live api bootstrap status: {v}");
-    if v.get("needs_setup").and_then(|x| x.as_bool()).unwrap_or(false) {
+    assert_eq!(s, 200, "live api bootstrap status: {st}");
+    if st.get("needs_setup").and_then(|x| x.as_bool()).unwrap_or(false) {
         let payload = serde_json::json!({
             "domain_name": LIVE_DOMAIN,
             "admin_username": ADMIN_USER,
-            "admin_password": ADMIN_PW,
+            "admin_password": pw,
         })
         .to_string();
         let (s, v) = curl_json(
@@ -112,24 +149,16 @@ fn live_login(base: &str) -> String {
             s == 201 || s == 409,
             "live api bootstrap (201 first run, 409 after): got {s} {v}"
         );
+        let (s, v) = login();
+        assert_eq!(s, 200, "live api login as {ADMIN_USER}: {v}");
+        return v["access_token"]
+            .as_str()
+            .expect("login must return access_token")
+            .to_string();
     }
-    let payload = serde_json::json!({
-        "username": ADMIN_USER,
-        "password": ADMIN_PW,
-        "domain": LIVE_DOMAIN,
-    })
-    .to_string();
-    let (s, v) = curl_json(
-        "POST",
-        &format!("{base}/api/v1/auth/login"),
-        None,
-        Some(&payload),
+    panic!(
+        "live api login rejected (status {s}) and the live DB is already bootstrapped by someone else: set LIVE_C_ADMIN_PW to the shared secret or reset the disposable stack (`docker compose -f rust/live-compose.yml down -v`)"
     );
-    assert_eq!(s, 200, "live api login as {ADMIN_USER}: {v}");
-    v["access_token"]
-        .as_str()
-        .expect("login must return access_token")
-        .to_string()
 }
 
 /// Infra ACL setup: ensure the `e2e-all` list (loopback + compose + LAN)
@@ -258,7 +287,7 @@ fn delete_live_extension(base: &str, token: &str, uuid: &str) {
 /// contacts. Polls (sipp re-REGISTERs on a loop, so a slow container still
 /// converges). Loud fail — never proceed unregistered (that would turn the
 /// bridge into a SUBSCRIBER_ABSENT mock-shaped pass).
-fn sipp_regs_up(esl: &pbx_fs::esl::RealEs) {
+async fn sipp_regs_up(esl: &pbx_fs::esl::RealEs) {
     let mut last = String::new();
     for _ in 0..45 {
         last = esl
@@ -267,7 +296,7 @@ fn sipp_regs_up(esl: &pbx_fs::esl::RealEs) {
         if last.contains(USER_A) && last.contains(USER_B) {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
     panic!("sipp regs missing (want {USER_A} + {USER_B} registered): {last:.2000}");
 }
@@ -296,7 +325,7 @@ async fn live_C_bridge() {
         "live FS must accept reloadxml, got {reloaded:?}"
     );
 
-    sipp_regs_up(&esl);
+    sipp_regs_up(&esl).await;
     eprintln!("[live_C] sipp regs up: {:?}", t0.elapsed());
 
     // Snapshot pre-existing CDR uuids: the graded rows must be NEW (from
@@ -343,17 +372,32 @@ async fn live_C_bridge() {
             found = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert!(found, "live channels must show {uuid}");
     eprintln!("[live_C] channels show uuid: {:?}", t0.elapsed());
 
     // Hold the answered call so billsec accrues (>=1s is the CDR bar).
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
 
     let killed = esl.try_api(&format!("uuid_kill {uuid}")).unwrap_or_default();
     assert!(killed.contains("+OK"), "uuid_kill must succeed, got {killed:?}");
     eprintln!("[live_C] uuid_kill +OK: {:?}", t0.elapsed());
+
+    // The kill must actually tear the channel down: poll until the uuid
+    // vanishes from `show channels` (25x200ms; presence may linger briefly).
+    let mut gone = false;
+    for _ in 0..25 {
+        let chans = pbx_fs::esl::live_channels(&esl)
+            .expect("live FS must answer show channels as json");
+        if !chans.iter().any(|c| c.uuid == uuid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(gone, "live channels must drop {uuid} after uuid_kill");
+    eprintln!("[live_C] channels drop uuid: {:?}", t0.elapsed());
 
     // Real CDR via mod_xml_cdr (xml_cdr.conf posts to api:8000 at hangup).
     // A bridge yields one CDR per leg, each addressed to itself
@@ -391,7 +435,7 @@ async fn live_C_bridge() {
         if cdr_ok {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
     assert!(
         cdr_ok,
