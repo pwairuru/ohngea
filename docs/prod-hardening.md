@@ -99,3 +99,35 @@ where API and FS share the box.
 Secret rotation: pull `ESL_PASSWORD` from a secret store at deploy time into
 the prod overlay (never commit it), restart FS or `reload mod_event_socket`;
 rotate quarterly and on any staff/API-host change.
+
+## 6. Upgrade notes (Track A1 fix round)
+
+Deploying the secret-defaults + token-isolation release is a flag day for
+credentials — plan a maintenance window:
+
+- **Access tokens: forced re-login.** Session decoders now require
+  `aud = "access"` (jsonwebtoken 11 rejects tokens carrying an unexpected
+  or missing audience once an expected audience is configured). Tokens
+  minted before the upgrade carry no `aud` and fail closed → every user
+  re-logins. Rotating `JWT_SECRET` at upgrade (required — release refuses
+  `test-secret` / `dev-secret-change` / `CHANGE_ME`) invalidates them
+  anyway.
+- **Password-reset links: re-request.** Reset decoders require
+  `purpose = "password-reset"` AND `aud = "password-reset"`; pre-upgrade
+  links (no `aud`) fail closed. Users with an in-flight link must request
+  a fresh one. Already-consumed links stay dead (marker-vs-hash check).
+- **Compose now fails closed on missing secrets.** `live-compose.yml` and
+  the `fs`/`rust` overlays require `FS_JWT_SECRET`, `POSTGRES_PASSWORD`,
+  `FS_ESL_PASSWORD`, `FS_XML_PASSWORD` (no defaults). Set all four before
+  restarting or the API container exits with a `set ... to ...` message.
+- **FreeSWITCH Basic creds.** Release refuses the factory
+  `freeswitch:ClueCon` pair — and any user still on the `ClueCon`
+  password. Rotate `FS_ESL_PASSWORD` / `FS_XML_PASSWORD` and update
+  `xml_curl.conf.xml` gateway-credentials to match.
+- **FreeBSD turnkey.** `ohngea_init` rotates every leftover placeholder
+  (`CHANGE_ME`, `dev-secret-change`, `ClueCon`) on first boot and migrates
+  old-format env files (injects `POSTGRES_PASSWORD`, rewrites the DSN);
+  fresh installs print the generated admin password in the ready banner.
+- **No `default_password` anywhere.** `docker/freeswitch/conf/vars.xml`
+  no longer ships `default_password=1234`; extensions authenticate with
+  their own per-extension secret from the API directory.
