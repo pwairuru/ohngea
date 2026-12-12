@@ -160,6 +160,26 @@ dialplan + `sofia status` RUNNING + `originate user/from@domain
 &bridge(user/to@domain)` + channels via `show channels as json` + real
 `uuid_kill` + CDR `NORMAL_CLEARING` poll against the live switch.
 
+Self-contained live-B stack (B core): `rust/live-compose.yml` defines
+`db` + `rust-api` + `freeswitch` in one file (no missing base file —
+the old `docker-compose.yml -f rust/docker-compose.fs.yml` overlay is
+unbootable). One command boots, waits, and runs the B suite:
+
+```bash
+bash rust/tests/live_fs_B.sh
+# FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022 cargo test -p pbx-api --test live_fs_B_test -- --ignored
+```
+
+Host env: `FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022` (host-mapped ESL);
+in-container ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT` inside
+`rust-api`); xml_curl/CDR Basic is `FS_XML_USER:FS_XML_PASSWORD`
+(`freeswitch:ClueCon`, matching `xml_curl.conf.xml`); API is
+`:${RUST_API_PORT:-8001}` on the host, `:8000` + `api` alias
+in-container. Knobs: `RUST_API_PORT`, `LAN_IP` (FreeSWITCH ext-sip-ip),
+`FS_JWT_SECRET`. The stack is disposable (`down -v` wipes live-B
+Postgres) and seeds only the isolated `live-b.local` domain — never
+point it at prod.
+
 ## Production runbook
 
 Env vars (12-factor; see root `.env.example` for local defaults):

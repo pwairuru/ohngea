@@ -1,0 +1,132 @@
+# Self-contained live-FreeSWITCH stack (Plan B core, Task 1).
+#
+# Usage (from repo root — single file, no missing base file):
+#   docker compose -f rust/live-compose.yml up -d --build db rust-api freeswitch
+#   FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022 cargo test -p pbx-api --test live_fs_B_test -- --ignored
+# Or via the wrapper: bash rust/tests/live_fs_B.sh
+#
+# What this gives you:
+# - Postgres (`db`) as the Rust API's store (disposable `live-b-pgdata`
+#   volume; live DB is `pbx_rust`, built by the Rust Migrator at boot —
+#   never point this at prod).
+# - `rust-api` (Axum, `rust/Dockerfile`, build context = repo ROOT so
+#   `provision/include_str!` sees `templates/`) with an `api` network
+#   alias: FreeSWITCH's stock `gateway-url http://api:8000/...` and CDR
+#   `http://...@api:8000/...` keep working with NO conf retargeting.
+# - Real FreeSWITCH (`freeswitch`, safarov image pinned) serving
+#   directory/dialplan over mod_xml_curl from the API and posting CDRs
+#   via mod_xml_cdr.
+#
+# Paths are relative to THIS file's directory (`rust/`): single-file
+# `docker compose -f rust/live-compose.yml` resolves relative paths
+# against `rust/`, so root-relative entries are spelled `..` /
+# `../docker/...` (unlike the multi-file overlays, which resolve against
+# the FIRST -f file's directory).
+#
+# Ports (host): `rust-api` maps `${RUST_API_PORT:-8001}:8000` (host 8001
+# avoids any collision; the container keeps serving :8000 for FS
+# xml_curl/CDR). FreeSWITCH ESL maps `8022:8021` (host 8022): in-container
+# ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT`), host runners point at
+# `127.0.0.1:8022`. SIP/RTP mirror the e2e convention (`5060/udp`,
+# `16384-16386/udp`).
+#
+# Env (12-factor):
+# - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD=ClueCon`
+#   reach the real switch from inside `rust-api`.
+# - `FS_XML_USER=freeswitch` / `FS_XML_PASSWORD=ClueCon` match
+#   `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml`
+#   `gateway-credentials` (and the CDR URL userinfo), so REGISTER-time
+#   Basic directory fetches authenticate.
+# - NOTE: `JWT_SECRET` defaults to a local dev value via `FS_JWT_SECRET`
+#   (NOT production) — release binaries refuse to boot with
+#   `test-secret`/empty/`dev-secret-change` (see rust/README.md
+#   Production runbook). Override with your own strong value for any
+#   shared environment.
+#
+# 16k header tolerance: axum 0.8 serve has no max_buf_size hook — enforce at
+# the edge proxy with `large_client_header_buffers 4 16k;`
+# (see pbx-api `MAX_HEADER_BYTES`).
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ohngea
+      POSTGRES_PASSWORD: ohngea
+      POSTGRES_DB: pbx_rust
+    volumes:
+      # postgres:18+ stores data in major-version subdirs: the volume MUST
+      # mount at /var/lib/postgresql (mounting .../data directly exits 1).
+      - live-b-pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ohngea -d pbx_rust"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rust-api:
+    build:
+      # Repo ROOT context (parent of this file's directory) so
+      # `rust/Dockerfile` + `provision/include_str!` see `templates/`.
+      context: ..
+      dockerfile: rust/Dockerfile
+    networks:
+      default:
+        aliases:
+          # Answer as `api` so the stock FS conf
+          # (`gateway-url http://api:8000/...`, CDR `http://...@api:8000/...`)
+          # reaches this service with no retargeting.
+          - api
+    ports:
+      # Host port follows $RUST_API_PORT (default 8001): the container keeps
+      # serving :8000 for FS xml_curl/CDR.
+      - "${RUST_API_PORT:-8001}:8000"
+    environment:
+      # RULING: sqlx scheme — postgresql:// (NOT postgresql+asyncpg://, which
+      # is a Python/SQLAlchemy scheme). pbx-api still normalizes legacy
+      # postgresql+asyncpg:// / postgresql:// → postgres:// for SeaORM.
+      # Live DB is `pbx_rust` (empty DB; Rust Migrator builds its full
+      # schema at boot). Do NOT use `ohngea` (legacy dev schema —
+      # boot migrate panics) or `ohngea_rust` (stale single-migration
+      # schema) or `pbx_live` (full alembic schema, whose column names
+      # diverge, e.g. `call_center_queue_uuid` vs Rust `queue_id`).
+      DATABASE_URL: postgresql://ohngea:ohngea@db:5432/pbx_rust
+      # Local live-stack secret (NOT production): release binary refuses
+      # `test-secret`/empty/`dev-secret-change` (see rust/README.md Production
+      # runbook). Uses FS_JWT_SECRET (not JWT_SECRET) so the root .env
+      # placeholder cannot leak in via interpolation.
+      JWT_SECRET: ${FS_JWT_SECRET:-21573444aff16ec4875f00afebd145cc8121cb3cf339301092707a69fdc06efc}
+      # Live switch (in-container DNS): the real FreeSWITCH below.
+      FS_ESL_HOST: freeswitch
+      FS_ESL_PORT: 8021
+      FS_ESL_PASSWORD: ClueCon
+      # Must match xml_curl `gateway-credentials` (REGISTER-time Basic auth
+      # on /api/internal/freeswitch/xml + mod_xml_cdr userinfo).
+      FS_XML_USER: freeswitch
+      FS_XML_PASSWORD: ClueCon
+    depends_on:
+      db:
+        condition: service_healthy
+
+  freeswitch:
+    # community Debian image with the full module set (mod_xml_curl,
+    # mod_xml_cdr, mod_sofia, fs_cli). Pinned 2026-09-25, same digest as
+    # rust/docker-compose.fs.yml.
+    image: safarov/freeswitch:latest@sha256:b31c743f4c911a19687c61e3214968f2a24f93f9d3d667cc26284192e158ffc6
+    command: ["freeswitch", "-nonat", "-nf"]
+    environment:
+      LAN_IP: ${LAN_IP:-192.168.100.82}
+    volumes:
+      # Root-relative (parent of this file's directory): single-file
+      # `docker compose -f rust/live-compose.yml` resolves against `rust/`.
+      - ../docker/freeswitch/conf:/etc/freeswitch
+    ports:
+      - "5060:5060/udp"
+      - "8022:8021"
+      - "16384-16386:16384-16386/udp"
+    depends_on:
+      rust-api:
+        condition: service_started
+
+volumes:
+  live-b-pgdata:
