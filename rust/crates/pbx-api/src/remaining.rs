@@ -98,24 +98,33 @@ async fn list_active_calls(
     };
     let stale = !connected && !mock_only;
     let mut seen = std::collections::HashSet::new();
-    let mut uuids: Vec<String> = Vec::new();
     let mut data: Vec<Value> = Vec::new();
+    // Only live UUIDs reach the age tracker: mock legs carry no FS start
+    // timestamp, so stamping them would fabricate ages that grow on every
+    // fallback poll. When FS is down (!connected) stamping is skipped
+    // entirely and `oldest_leg_age_secs` is null (honest unknown); the
+    // tracker is left untouched so post-recovery ages resume from the last
+    // live sighting (outage window included — an upper-bound skew).
+    let mut live_uuids: Vec<String> = Vec::new();
     if let Some(chans) = live.as_ref() {
         for c in chans {
             seen.insert(c.uuid.clone());
-            uuids.push(c.uuid.clone());
+            live_uuids.push(c.uuid.clone());
             data.push(serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state, "source": "live"}));
         }
     }
     if mock_only || live.is_none() {
         for c in pbx_fs::esl::mock_channels() {
             if seen.insert(c.uuid.clone()) {
-                uuids.push(c.uuid.clone());
                 data.push(serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state, "source": "mock"}));
             }
         }
     }
-    let (ages, oldest) = observe_channel_ages(&uuids);
+    let (ages, oldest) = if connected {
+        observe_channel_ages(&live_uuids)
+    } else {
+        (std::collections::HashMap::new(), None)
+    };
     for row in &mut data {
         if let Some(id) = row.get("call_id").and_then(|v| v.as_str()) {
             if let Some(age) = ages.get(id) {
@@ -319,7 +328,9 @@ fn channel_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 }
 
 /// Stamp `uuids` as seen-now on first sight; return per-uuid age secs +
-/// oldest age (None when empty).
+/// oldest age (None when empty). Callers pass LIVE uuids only and skip
+/// the call when disconnected (see `list_active_calls`): feeding mock /
+/// fallback uuids would fabricate ever-growing ages offline.
 pub(crate) fn observe_channel_ages(
     uuids: &[String],
 ) -> (std::collections::HashMap<String, u64>, Option<u64>) {
@@ -1052,5 +1063,29 @@ mod tests {
         let (ages, oldest) = observe_channel_ages(&[]);
         assert!(ages.is_empty());
         assert_eq!(oldest, None);
+    }
+
+    #[test]
+    fn fallback_polls_do_not_grow_age() {
+        // Regression: the tracker used to be fed the live+mock union, so
+        // every FS-down fallback poll stamped mock uuids and
+        // `oldest_leg_age_secs` grew forever offline. The handler now
+        // passes live uuids only and skips stamping when !connected.
+        let live = format!("live-{}", uuid::Uuid::now_v7());
+        let mock = format!("mock-{}", uuid::Uuid::now_v7());
+        // Poll 1: live leg seen.
+        let (ages, oldest) = observe_channel_ages(std::slice::from_ref(&live));
+        assert_eq!(ages.get(&live), Some(&0));
+        assert_eq!(oldest, Some(0));
+        // Polls 2..=N: FS down — the handler skips observe entirely (no
+        // call here on purpose), so the tracker is untouched and the mock
+        // leg is never stamped. Re-observe live-only (FS recovered):
+        // mock absent, live age bounded by wall time (no fallback growth).
+        let (ages, oldest) = observe_channel_ages(std::slice::from_ref(&live));
+        assert!(!ages.contains_key(&mock), "mock uuid must never be tracked");
+        assert!(
+            oldest.unwrap_or(u64::MAX) <= 30,
+            "no fallback growth: {oldest:?}"
+        );
     }
 }

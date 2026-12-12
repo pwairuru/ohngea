@@ -7,6 +7,12 @@
 //!
 //! `/health` semantics are deliberately unchanged (always 200 liveness):
 //! liveness = "process alive", readiness = "can serve".
+//!
+//! Rollout: keep existing `/health` LB checks until every replica serves
+//! `/api/v1/readyz`, then switch LB readiness to readyz — never use
+//! readyz for auto-restart (it 503s when FS is down even though the API
+//! process itself is healthy; that means "stop routing here", not
+//! "restart me").
 
 use axum::{http::StatusCode, response::IntoResponse, Json, Router};
 use sea_orm::ConnectionTrait;

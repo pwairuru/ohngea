@@ -600,6 +600,82 @@ async fn live_paths_are_labeled_and_mock_gated() {
     );
 }
 
+// (T7.8b) DB-down honesty: counts paths 503 {detail}, never silent 0.
+// In-process by dropping the `cdr` + `extensions` tables in THIS test
+// process only, then restoring via idempotent `create_schema` (and
+// re-asserting 200s after restore). #[ignore]: runs ALONE —
+//   cargo test -p pbx-api --test system_test db_down_counts_503 \
+//     -- --exact --nocapture
+// (a dropped table would break parallel suites sharing the pool, and the
+// shared pool cannot be pointed at a dead DB per-test: `conn()` inits
+// once per process). sqlite-only: `DROP TABLE` is the portable breaker;
+// on postgres the FK graph needs CASCADE.
+#[tokio::test]
+#[ignore]
+async fn db_down_counts_503() {
+    use sea_orm::ConnectionTrait;
+    if std::env::var("DATABASE_URL")
+        .map(|u| u.contains("postgres"))
+        .unwrap_or(false)
+    {
+        panic!("db_down_counts_503 is sqlite-only; use the manual PG-down probe in docs/ops.md");
+    }
+    let token = login_token().await;
+    let db = pbx_api::routing_db::conn().await;
+
+    async fn metric_5xx() -> u64 {
+        let app = pbx_api::test_app();
+        let res = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 256)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes).to_string();
+        body.lines()
+            .find(|l| l.starts_with("pbx_http_5xx_total "))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+    let five_xx_before = metric_5xx().await;
+
+    for t in ["cdr", "extensions"] {
+        db.execute_unprepared(&format!("DROP TABLE IF EXISTS {t}"))
+            .await
+            .expect("drop table");
+    }
+    for path in [
+        "/api/v1/cdr/stats",
+        "/api/v1/system/metrics",
+        "/api/v1/analytics/system_counts",
+    ] {
+        let (s, b) = get_json(&token, path).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{path}: {b}");
+        assert!(
+            b.get("detail").and_then(|v| v.as_str()).is_some(),
+            "{path} must carry {{detail}}: {b}"
+        );
+    }
+    // Owned 503s feed the series (lower-bound coverage, see metrics.rs).
+    let five_xx_after = metric_5xx().await;
+    assert!(
+        five_xx_after >= five_xx_before + 3,
+        "5xx counter must grow by the 3 forced 503s: {five_xx_before} -> {five_xx_after}"
+    );
+
+    // Restore + prove the paths go 200 again (no residue for later runs).
+    pbx_db::create_schema(db).await.expect("restore schema");
+    for path in [
+        "/api/v1/cdr/stats",
+        "/api/v1/system/metrics",
+        "/api/v1/analytics/system_counts",
+    ] {
+        let (s, b) = get_json(&token, path).await;
+        assert_eq!(s, StatusCode::OK, "{path} after restore: {b}");
+    }
+}
 // (T7.8) counts are live, not silent zeros: a created extension shows up.
 #[tokio::test]
 async fn system_counts_reflect_created_rows() {

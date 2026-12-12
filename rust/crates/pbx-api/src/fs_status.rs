@@ -5,8 +5,9 @@
 //! Order: models → schemas → handlers → esl.
 //!
 //! esl: `RealEs::from_env` with graceful mock fallback. `connected` is
-//! honest: true only when a real ESL round-trip succeeds, false otherwise
-//! (15s-cache parity is in-memory process-local here).
+//! honest: true only when a real ESL round-trip succeeds, false otherwise.
+//! Probes are live on every call (no cache — same no-cache rule as
+//! `/metrics`; keep scrapes/polls >= 15s apart).
 
 use axum::{http::StatusCode, response::IntoResponse, Extension as AxExtension, Json, Router};
 use pbx_fs::esl::{is_connected_body, strip_esl_body, truncate_head, EsClient, RealEs};
@@ -177,6 +178,11 @@ pub(crate) fn parse_gateway_state(reply: &str) -> &'static str {
 /// `sofia status gateway <name>` over ESL (never reload/rescan/kill).
 /// DB failure → 503 `{detail}` (never silent empty); FS down → every row
 /// `UNKNOWN` with top-level `connected: false`.
+/// Fleet note: gateway probes run SEQUENTIALLY, one `try_api` per row —
+/// each bounded by the ESL TCP timeouts (~1s connect + ~2.5s read, see
+/// pbx-fs `esl`), so a large fleet adds ~3.5s worst case per gateway.
+/// Keep gateway counts small or poll sparingly; a timeout degrades that
+/// row to `UNKNOWN`, never the whole response.
 async fn gateways_status(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {

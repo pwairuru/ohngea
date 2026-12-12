@@ -9,12 +9,21 @@
 //!   rejection counters by username + IP. Process-local: resets on restart
 //!   (single-replica caveat documented on the response + in docs/ops.md).
 //!
-//! Counter wiring: [`record_http_status`] / [`record_login_rejection`] are
-//! the choke points. Owned 503 paths (system/cdr/analytics) call
-//! `record_http_status`; login rejections are recorded by A4's throttle
-//! path (auth.rs untouched here — see docs/ops.md runbook). Handler tests
+//! Counter wiring and honest scope: [`record_http_status`] /
+//! [`record_login_rejection`] are the choke points. Owned 503 paths
+//! (system/cdr/analytics/gateways) call `record_http_status`; handler tests
 //! drive the record fns directly, so the counters are covered without
 //! coupling to A4 internals.
+//!
+//! SCOPE (not global yet): `pbx_http_5xx_total` counts *recorded* 5xx from
+//! the owned 503 choke points above (+ tests) — it is a lower bound, NOT a
+//! full 5xx tally. Full coverage needs one line in the final-response layer
+//! (`request_log_middleware` in lib.rs — cross-track, not T7-owned):
+//! `crate::metrics::record_http_status(res.status().as_u16());`
+//! Likewise `pbx_login_rejected_total` counts *recorded* rejections; A4's
+//! throttle path (auth.rs, not T7-owned) is not yet wired to
+//! `record_login_rejection`. Dashboard alerts must treat both as lower
+//! bounds until those one-line wirings land.
 
 use axum::{http::StatusCode, response::IntoResponse, Extension, Json, Router};
 use sea_orm::TransactionTrait;
@@ -32,8 +41,10 @@ static HTTP_5XX_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LOGIN_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Record an HTTP response status for `pbx_http_5xx_total`. Call on every
-/// final response (currently: owned 503 paths + tests; global middleware
-/// wiring is a one-line follow-up in the request-log layer — see runbook).
+/// final response for full coverage; current callers are the owned 503
+/// choke points + tests (the global one-line hook in the request-log layer
+/// is a cross-track follow-up — see module docs). Until that lands the
+/// series counts owned-503-only and is a lower bound.
 pub fn record_http_status(status: u16) {
     if status >= 500 {
         HTTP_5XX_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +111,12 @@ fn failure_windows() -> (
     (n5m, events.len(), by_user, by_ip)
 }
 
+/// GET /api/v1/auth/failures — process-local rejection counters.
+/// Intentionally tenant-authed with NO dedicated perm (observe-only
+/// aggregates: 5m/1h counts by username + IP, all-time total; no
+/// credentials or throttle state exposed). Global per-replica view, not
+/// per-tenant — operators who need it gated can add a `deny_if_missing`
+/// perm arm without changing the shape.
 async fn auth_failures(Extension(_claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
     let (n5m, n1h, by_user, by_ip) = failure_windows();
     (
@@ -125,6 +142,11 @@ pub fn auth_failures_router() -> Router {
 /// Prometheus text exposition. Always 200 (scrape must not flap):
 /// degradation is expressed *in* the metrics (`pbx_db_connected 0`,
 /// `pbx_cdr_lag_secs -1`, `pbx_fs_connected 0`).
+///
+/// No scrape cache (deliberate): every GET performs live ESL + DB probes
+/// so scrapes stay honest. Keep the Prometheus `scrape_interval >= 15s`;
+/// per-probe cost is bounded by the ESL TCP timeouts (~1s connect +
+/// ~2.5s read per probe, see pbx-fs `esl`).
 async fn metrics_text() -> impl IntoResponse {
     let fs = crate::fs_status_probe();
     let fs_connected = fs
@@ -155,6 +177,7 @@ async fn metrics_text() -> impl IntoResponse {
         }
         Err(_) => (false, -1),
     };
+    // Owned-503-only until the middleware hook lands (see module docs):
     // 503-bearing owned paths report via record_http_status at the call
     // site; this read is side-effect free.
     let body = format!(
@@ -173,10 +196,10 @@ async fn metrics_text() -> impl IntoResponse {
          # HELP pbx_cdr_lag_secs Seconds since newest CDR ingested (-1 unknown/empty).\n\
          # TYPE pbx_cdr_lag_secs gauge\n\
          pbx_cdr_lag_secs {}\n\
-         # HELP pbx_http_5xx_total Total HTTP 5xx responses served.\n\
+         # HELP pbx_http_5xx_total Total recorded HTTP 5xx from owned 503 choke points (lower bound until middleware wiring lands).\n\
          # TYPE pbx_http_5xx_total counter\n\
          pbx_http_5xx_total {}\n\
-         # HELP pbx_login_rejected_total Total rejected logins observed.\n\
+         # HELP pbx_login_rejected_total Total recorded rejected logins (A4 throttle wiring pending; lower bound).\n\
          # TYPE pbx_login_rejected_total counter\n\
          pbx_login_rejected_total {}\n\
          # HELP process_uptime_secs API process uptime in seconds.\n\
