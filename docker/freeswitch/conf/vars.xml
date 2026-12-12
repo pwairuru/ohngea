@@ -1,7 +1,11 @@
 <!-- Minimal vars for the E2E stack. Domain names are NOT pinned here —
      directory + dialplan come from the API keyed by whatever domain the
-     endpoints register with. -->
+     endpoints register with.
+     No `default_password` is shipped: every extension authenticates with
+     its own per-extension secret issued by the API directory (a shared
+     default would let any endpoint register as any extension). If a
+     per-deploy fallback is ever needed, generate it at deploy time
+     (never commit it) — API-issued passwords always win. -->
 <include>
-  <X-PRE-PROCESS cmd="set" data="default_password=1234"/>
   <X-PRE-PROCESS cmd="set" data="sound_prefix=$${sounds_dir}/en/us/callie"/>
 </include>

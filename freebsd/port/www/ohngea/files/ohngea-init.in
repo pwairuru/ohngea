@@ -74,9 +74,33 @@ ohngea_init_start() {
     fi
     DB_PW=$(sed -n 's/^POSTGRES_PASSWORD=//p' "${ohngea_env_file}" 2>/dev/null | tail -1)
     if [ -z "${DB_PW}" ] || [ "${DB_PW}" = "CHANGE_ME" ]; then
-        # Pre-placeholder env files (old sample): fall back to the password
-        # embedded in DATABASE_URL so role creation matches the app DSN.
-        DB_PW=$(sed -n 's#^DATABASE_URL=.*://[^:]*:\([^@]*\)@.*#\1#p' "${ohngea_env_file}" 2>/dev/null | tail -1)
+        if grep -q "^POSTGRES_PASSWORD=" "${ohngea_env_file}" 2>/dev/null; then
+            # Placeholder line present but still empty/leftover (the rotation
+            # above covers CHANGE_ME): read the DSN password so role
+            # creation matches the app DSN.
+            DB_PW=$(sed -n 's#^DATABASE_URL=.*://[^:]*:\([^@]*\)@.*#\1#p' "${ohngea_env_file}" 2>/dev/null | tail -1)
+        else
+            # Old-format file (pre-placeholder sample): no POSTGRES_PASSWORD
+            # line at all. Migrate it — never reuse the DSN password as-is
+            # (it is typically the `ohngea` factory default). A strong custom
+            # DSN password is adopted (injected as POSTGRES_PASSWORD); any
+            # factory/weak value is replaced with a fresh secret and the DSN
+            # rewritten to match, so role creation and the app agree.
+            _dsn_pw=$(sed -n 's#^DATABASE_URL=.*://[^:]*:\([^@]*\)@.*#\1#p' "${ohngea_env_file}" 2>/dev/null | tail -1)
+            case "${_dsn_pw}" in
+                ""|"CHANGE_ME"|"ohngea"|"test-secret"|"dev-secret-change"|"ClueCon"|"password")
+                    DB_PW=$(openssl rand -hex 24)
+                    sed -i '' "s|://\\([^:]*\\):[^@]*@|://\\1:${DB_PW}@|" "${ohngea_env_file}" 2>/dev/null || sed -i "s|://\\([^:]*\\):[^@]*@|://\\1:${DB_PW}@|" "${ohngea_env_file}"
+                    printf 'POSTGRES_PASSWORD=%s\n' "${DB_PW}" >> "${ohngea_env_file}"
+                    echo "Migrated old env file: fresh POSTGRES_PASSWORD injected, DSN rewritten"
+                    ;;
+                *)
+                    DB_PW="${_dsn_pw}"
+                    printf 'POSTGRES_PASSWORD=%s\n' "${DB_PW}" >> "${ohngea_env_file}"
+                    echo "Migrated old env file: POSTGRES_PASSWORD adopted from DSN"
+                    ;;
+            esac
+        fi
     fi
 
     # 2) postgres: initdb only when datadir missing, then start + wait.
