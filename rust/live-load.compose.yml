@@ -1,0 +1,149 @@
+# Live-LOAD overlay for the self-contained live-FreeSWITCH stack.
+#
+# Usage (from repo root; NEVER edit rust/live-compose.yml for load runs):
+#   source /tmp/opencode/live.env   # or export POSTGRES_PASSWORD/FS_JWT_SECRET/
+#                                   # FS_ESL_PASSWORD/FS_XML_PASSWORD + RUST_API_PORT
+#   # 1. Widen RTP + apply resource limits (RECREATES freeswitch + restarts
+#   #    rust-api/db with limits; OPERATOR-GATED — the C-suite sipp regs and
+#   #    any in-flight run are disrupted, so never do this mid-suite):
+#   docker compose -f rust/live-compose.yml -f rust/live-load.compose.yml \
+#     up -d --build db rust-api freeswitch
+#   # 2. Start the load SIP actors (COUNT users, isolated RANGE in the shared
+#   #    live-b.local tenant — a second tenant is not seedable via public API,
+#   #    see the driver header):
+#   COUNT=50 BASE_EXT=2001 BASE_SPORT=5081 \
+#     docker compose -f rust/live-compose.yml -f rust/live-load.compose.yml \
+#     up -d sipp-load
+#   # 3. Drive load (from rust/):
+#   COUNT=50 LOAD_RATE=2 FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022 \
+#     RUST_API_PORT=8011 cargo test -p pbx-api --test live_fs_load_test \
+#     -- --ignored --nocapture
+#   # N=100 split across two generators (halves the per-process FD/loop load):
+#   COUNT=50 BASE_EXT=2001 ... up -d sipp-load            # users 2001-2050
+#   COUNT=50 BASE_EXT=2051 BASE_SPORT=5131 ... up -d sipp-load-2  # 2051-2100
+#   # then COUNT=100 in the driver (regs-up gate covers all 100).
+#
+# What this overlay changes vs rust/live-compose.yml:
+# - freeswitch RTP publish 16384-16386/udp (3 ports ~= 1 media call: one
+#   bridged call holds 2 FS-side RTP ports, +1 headroom) widened to
+#   16384-17384/udp (1001 ports ~= 500 concurrent media calls). Written as
+#   ONE range; `docker compose config` on compose 2.40.3+ds1 renders only the
+#   first 616 entries (display artifact — verified: `create` passes all 1001
+#   bindings to the daemon, min 16384 max 17384). Operator verifies with
+#   `docker inspect <fs> --format '{{len .HostConfig.PortBindings}}'` (=1003:
+#   5060/udp + 8021/tcp + 1001 RTP) or `docker port`, NOT `config`.
+# - Resource limits (single FS node is a KNOWN load risk; limits make the
+#   ceiling explicit instead of OOM-killing the host):
+#     freeswitch 4 cpu / 4G, rust-api 2 cpu / 2G, db 1G (no cpu cap).
+#   Both `deploy.resources.limits` (canonical) and top-level mem_limit/cpus
+#   (honored by `docker compose up`) are set. Verify under load with
+#   `docker stats --no-stream`.
+# - Adds sipp-load (+ sipp-load-2 behind the `load-split` profile): COUNT
+#   registrar+UAS loop pairs from ./tests/sipp/load (bind mount, no rebuild).
+#   SIP/RTP stay on the compose network (no host ports); media FS<->sipp is
+#   container-internal, so host RTP publish only matters for host-side capture.
+#
+# Host specs for the run log are recorded by the test drivers (CSV `# host:`
+# header + stderr banner): nproc / free / df / compose + image digests.
+# Reference smoke host (2026-12-12): 8 cpu, 31G RAM, 443G disk (99% used —
+# 4.6G free; disk-full is a known soak risk, watch `df`), compose 2.40.3+ds1.
+
+services:
+  db:
+    mem_limit: 1g
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  rust-api:
+    cpus: 2.0
+    mem_limit: 2g
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2G
+
+  freeswitch:
+    cpus: 4.0
+    mem_limit: 4g
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 4G
+    ports:
+      - "5060:5060/udp"
+      - "8022:8021"
+      # Merge note: compose APPENDS overlay ports and dedups identical
+      # entries, so the base 16384-16386 entries merge with this range into
+      # exactly 16384-17384 (verified via `create` -> 1001 udp bindings).
+      - "16384-17384:16384-17384/udp"
+    volumes:
+      # TEMPORARY credential rotation (T9 smoke): the release API's A1
+      # fail-closed gate 401s factory-ClueCon Basic auth, so the stock
+      # gateway-credentials/CDR userinfo CANNOT fetch directory or post CDRs
+      # on this stack (verified: FS log `HTTP error 401`, zero regs for both
+      # the C and load farms). These nested bind mounts shadow ONLY these two
+      # files with strong-credential copies from ./tests/sipp/load (byte
+      # identical except the password); the API side comes from the
+      # FS_XML_PASSWORD env (same value) at `up` time. EFFECTIVE ONLY under
+      # this overlay. TEMPORARY: remove both mounts when the operator performs
+      # the permanent Integration-TODO rotation (strong creds in the base
+      # confs + env); the rotation secret lives in scratch
+      # (/tmp/opencode/live-load.env, mode 600) — NEVER in git.
+      - ./tests/sipp/load/xml_curl.load.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      - ./tests/sipp/load/xml_cdr.load.conf.xml:/etc/freeswitch/autoload_configs/xml_cdr.conf.xml:ro
+
+  # Live-LOAD SIP actor farm (Task 9): COUNT auto-answering UAs registering
+  # BASE_EXT.. against DOMAIN and answering bridged INVITEs (FS-side teardown
+  # authority — see tests/sipp/load/uas_answer_hold.xml). Boot AFTER the
+  # driver seeds the extension rows, or loops 403-retry until it does.
+  # Image note (verified 2026-12-12): the digest pinned in live-compose.yml
+  # (c459f4dd...) 404s on Docker Hub, so NO digest pin here — `missing` uses
+  # the local ctaloi/sipp:latest when present (SAME bytes as the running
+  # C-suite sipp: `docker inspect rust-sipp-1 {{.Image}}` == local latest Id)
+  # and pulls current :latest on a fresh host. The driver records the
+  # resolved `{{.Image}}` digest in the run log for reproducibility.
+  sipp-load:
+    image: ctaloi/sipp:latest
+    pull_policy: missing
+    depends_on:
+      freeswitch:
+        condition: service_started
+    environment:
+      FS_HOST: freeswitch
+      FS_PORT: 5060
+      COUNT: "${COUNT:-50}"
+      BASE_EXT: "${BASE_EXT:-2001}"
+      BASE_SPORT: "${BASE_SPORT:-5081}"
+      BASE_RTP: "${BASE_RTP:-6400}"
+      DOMAIN: "${DOMAIN:-live-b.local}"
+      SIP_PASS: "${SIP_PASS:-1234}"
+    volumes:
+      - ./tests/sipp/load:/scenarios:ro
+    entrypoint: ["/bin/sh", "/scenarios/sipp-load-entrypoint.sh"]
+
+  # Second generator for the N=100 split (users BASE_EXT.. on distinct SIP
+  # ports + RTP slices; run with COUNT=50 BASE_EXT=2051 BASE_SPORT=5131
+  # BASE_RTP=6900 so the two farms never share a user, port, or RTP slice).
+  sipp-load-2:
+    image: ctaloi/sipp:latest
+    pull_policy: missing
+    profiles: ["load-split"]
+    depends_on:
+      freeswitch:
+        condition: service_started
+    environment:
+      FS_HOST: freeswitch
+      FS_PORT: 5060
+      COUNT: "${COUNT:-50}"
+      BASE_EXT: "${BASE_EXT:-2051}"
+      BASE_SPORT: "${BASE_SPORT:-5131}"
+      BASE_RTP: "${BASE_RTP:-6900}"
+      DOMAIN: "${DOMAIN:-live-b.local}"
+      SIP_PASS: "${SIP_PASS:-1234}"
+    volumes:
+      - ./tests/sipp/load:/scenarios:ro
+    entrypoint: ["/bin/sh", "/scenarios/sipp-load-entrypoint.sh"]
