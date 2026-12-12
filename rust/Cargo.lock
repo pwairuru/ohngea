@@ -2691,8 +2691,10 @@ name = "pbx-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "chrono",
  "extism",
+ "futures-core",
  "minijinja",
  "opentelemetry",
  "opentelemetry_sdk",

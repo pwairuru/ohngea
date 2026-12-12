@@ -894,6 +894,51 @@ async fn restore_backup(
         .into_response()
 }
 
+/// Chunk size for streamed downloads: a backup of any size crosses the
+/// wire in 64 KiB pieces, so RAM stays flat instead of holding the file.
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Chunked `Stream` over an open backup file. A manual `futures_core`
+/// impl — no tokio-util needed (`futures-core`/`bytes` are already in the
+/// lock via axum, so no new dependency).
+struct FileStream {
+    file: tokio::fs::File,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl futures_core::Stream for FileStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use tokio::io::AsyncRead as _;
+        let this = self.get_mut();
+        if this.done {
+            return std::task::Poll::Ready(None);
+        }
+        let mut read_buf = tokio::io::ReadBuf::new(&mut this.buf);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => {
+                this.done = true;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    this.done = true;
+                    std::task::Poll::Ready(None)
+                } else {
+                    std::task::Poll::Ready(Some(Ok(bytes::Bytes::copy_from_slice(&this.buf[..n]))))
+                }
+            }
+        }
+    }
+}
+
 #[tracing::instrument(fields(name = %name))]
 async fn download_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
@@ -920,9 +965,8 @@ async fn download_backup(
             .into_response();
     }
     let full = backup_dir().join(&safe);
-    let len = tokio::fs::metadata(&full).await.map(|m| m.len()).ok();
-    let bytes = match tokio::fs::read(&full).await {
-        Ok(b) => b,
+    let file = match tokio::fs::File::open(&full).await {
+        Ok(f) => f,
         Err(_) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -931,11 +975,15 @@ async fn download_backup(
                 .into_response();
         }
     };
+    let len = file.metadata().await.map(|m| m.len()).ok();
+    // Stream the file in 64 KiB chunks — never `tokio::fs::read` the whole
+    // backup into RAM.
+    let body = axum::body::Body::from_stream(FileStream {
+        file,
+        buf: vec![0u8; DOWNLOAD_CHUNK_BYTES],
+        done: false,
+    });
     // Single fixed content-type: attachment bytes, never sniffed/executed.
-    // NOTE: this still buffers one backup file in RAM; true streaming needs
-    // `tokio-util::io::ReaderStream` + `Body::from_stream`, i.e. a new
-    // `[dependencies]` entry — deliberately left as a follow-up so this
-    // track stays confined to backup.rs (see T6-report).
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -952,7 +1000,7 @@ async fn download_backup(
             headers.insert(header::CONTENT_LENGTH, v);
         }
     }
-    (headers, bytes).into_response()
+    (headers, body).into_response()
 }
 
 #[tracing::instrument(fields(name = %name))]
@@ -1429,8 +1477,13 @@ mod tests {
         // NOTE: distinct from every name the 404 test probes, so a
         // concurrent 404 run still sees only absent files.
         let name = format!("db-{own}-424242.sql");
-        let payload = b"-- PostgreSQL database dump\nSELECT 42;\n";
-        std::fs::write(backups.join(&name), payload).unwrap();
+        // Large-ish patterned payload spanning several 64 KiB stream
+        // chunks, so the test exercises the chunked path (multiple
+        // `poll_next` reads reassembled in order), not a single read.
+        let payload: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
+        std::fs::write(backups.join(&name), &payload).unwrap();
 
         // Pool init (via login) happens with the REAL environment: setting
         // BACKUP_DIR first would be harmless, but login-before-mutate is the
