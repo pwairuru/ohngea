@@ -723,51 +723,19 @@ async fn voicemail_dir_B(token: &str) {
     );
 }
 
-/// B-feature music on hold: seed a real `live-b.local` domains row, then a
-/// stream under it -> `local_stream.conf` carries
-/// `<directory name="live-b.local/live-b-moh..." uuid="...">`. Cleanup:
-/// the cross-tenant stream row is not API-deletable, so DELETE the domain
-/// row (the `live-b.local` label footprint); the orphaned stream row stays
-/// invisible in this per-process throwaway DB.
+/// B-feature music on hold: seed a stream under the caller's own tenant
+/// (the stub `default` tenant, like every other B fn) -> `local_stream.conf`
+/// carries `<directory name="default/live-b-moh..." uuid="...">`. Seed tenant
+/// and fetch token must match: cross-tenant read-back is 404 by design
+/// (tenant-scoped config XML), so a `live-b.local`-owned row could never be
+/// read back with this token. Cleanup: DELETE the stream (same-tenant, no
+/// orphan rows).
 #[allow(non_snake_case)]
 async fn moh_B(token: &str) {
     let (s, b) = post_json(
         token,
-        "/api/v1/domains",
-        serde_json::json!({"domain_name": "live-b.local"}),
-    )
-    .await;
-    let domain_id = if s == StatusCode::CREATED {
-        b["domain_id"].as_str().unwrap().to_string()
-    } else {
-        assert_eq!(s, StatusCode::CONFLICT, "seed domain: {b}");
-        let res = pbx_api::test_app()
-            .oneshot(bearer(
-                Request::get("/api/v1/domains").body(Body::empty()).unwrap(),
-                token,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "list domains");
-        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        v["data"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .find(|d| d.get("domain_name").and_then(|n| n.as_str()) == Some("live-b.local"))
-            .and_then(|d| d.get("domain_id").and_then(|u| u.as_str()))
-            .expect("live-b.local domain must exist")
-            .to_string()
-    };
-
-    let (s, b) = post_json(
-        token,
         "/api/v1/music_on_hold",
-        serde_json::json!({"name": "live-b-moh", "domain_uuid": domain_id}),
+        serde_json::json!({"name": "live-b-moh"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "seed moh: {b}");
@@ -780,26 +748,18 @@ async fn moh_B(token: &str) {
     .await;
     assert_eq!(s, StatusCode::OK, "local_stream.conf fetch");
     assert!(
-        xml.contains("<directory name=\"live-b.local/live-b-moh") && xml.contains(&moh_uuid),
+        xml.contains("<directory name=\"default/live-b-moh") && xml.contains(&moh_uuid),
         "local_stream.conf must serve the seeded stream: {xml}"
     );
 
     let s = delete_bearer(token, &format!("/api/v1/music_on_hold/{moh_uuid}")).await;
-    // Cross-tenant row: the tenant-scoped MOH DELETE/PATCH 404s (no
-    // multi-tenant token yet), and domain delete does not cascade MOH —
-    // so drop the `live-b.local` domain row itself (succeeds; the stream
-    // row is orphaned in this per-process throwaway DB, invisible to
-    // tenant queries and to every other B fn).
+    // Same-tenant delete succeeds; keep NOT_FOUND in the tolerance set
+    // (TODO(product) style: never fail cleanup on an already-gone row).
     // TODO(product): cross-tenant MOH delete currently 404s; tighten to
     // 204/200 when fixed.
     assert!(
         s == StatusCode::NO_CONTENT || s == StatusCode::OK || s == StatusCode::NOT_FOUND,
-        "delete moh (404 until cross-tenant delete is fixed): {s}"
-    );
-    let s = delete_bearer(token, &format!("/api/v1/domains/{domain_id}")).await;
-    assert!(
-        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
-        "delete domain: {s}"
+        "delete moh: {s}"
     );
 }
 
