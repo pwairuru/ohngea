@@ -414,6 +414,10 @@ fn note_login_success(ip: &str, username_raw: &str) {
 /// the failure just tripped a login bucket. Trips keep the
 /// `login rejected: throttled` prefix so the fail2ban filter counts them.
 fn login_rejected(ip: &str, username_raw: &str) -> (StatusCode, &'static str) {
+    // Feed the T7 counters (`/api/v1/auth/failures`,
+    // `pbx_login_rejected_total`): every handler-side login failure lands
+    // here, including the 429 trip below. Throttle state untouched.
+    crate::metrics::record_login_rejection(username_raw, ip);
     if note_login_failure(ip, username_raw) {
         unauthorized()
     } else {
@@ -445,6 +449,14 @@ fn throttle_client(headers: &HeaderMap) -> String {
 }
 
 fn throttled(endpoint: &str, client: &str) -> (StatusCode, Json<serde_json::Value>) {
+    // Middleware-side trip: the request never reached the handler, so
+    // `login_rejected` didn't fire. Feed the T7 counters for the login
+    // surface too (no account key is plumbed here — tag by endpoint).
+    // Reset-request/confirm trips are reset abuse, not login rejections,
+    // so they stay out of the login series. Throttle state untouched.
+    if endpoint == "login" || endpoint == "mfa_verify" {
+        crate::metrics::record_login_rejection(endpoint, client);
+    }
     // Message keeps the `login rejected` prefix so the fail2ban
     // `ohngea-api` filter counts throttle trips as auth attacks.
     tracing::warn!(endpoint, client = %client, "login rejected: throttled");

@@ -23,7 +23,12 @@ pub struct Claims {
     /// password-reset tokens carry `aud = "password-reset"`. Both decoders
     /// enforce their expected value so a reset link can never double as a
     /// session (and vice versa), even though both are HMAC'd with the same
-    /// `JWT_SECRET`. Legacy tokens without `aud` default to `"access"`.
+    /// `JWT_SECRET`. A missing `aud` falls back to `"access"` via the serde
+    /// default (jsonwebtoken 11 only checks `aud` when present), so pre-`aud`
+    /// session tokens still decode — the upgrade's forced re-login comes
+    /// from the required `JWT_SECRET` rotation, not this check. Reset links
+    /// are stricter: `ResetClaims.aud` has no default, so pre-`aud` reset
+    /// tokens fail closed at deserialization.
     #[serde(default = "default_access_aud")]
     pub aud: String,
 }

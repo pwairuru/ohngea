@@ -142,3 +142,12 @@ credentials — plan a maintenance window:
 - **No `default_password` anywhere.** `docker/freeswitch/conf/vars.xml`
   no longer ships `default_password=1234`; extensions authenticate with
   their own per-extension secret from the API directory.
+- **Over-long passwords (>72 bytes) now fail closed.** bcrypt truncates
+  past 72 bytes, so `hash_password` stores an unverifiable marker and
+  `verify_password` returns `false` for longer inputs instead of checking
+  a silently-truncated prefix (`pbx-core/src/auth.rs:MAX_PASSWORD_BYTES`).
+  Users with such passwords must reset to a ≤72-byte password after upgrade.
+- **Extension `call_timeout` is clamped to 60 s.** Originated legs use
+  `effective_call_timeout` (`FRAUD_MAX_CALL_TIMEOUT_SECS = 60`,
+  `pbx-api/src/fs_xml.rs:410-476`): values above 60 are clamped, never
+  honored. Re-check dialplan timeout expectations after upgrade.

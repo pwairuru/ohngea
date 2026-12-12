@@ -24,15 +24,16 @@ paths, endpoints, and env vars verified in-tree on 2026-12-12.
 | First-boot: polls `GET /health`, bootstraps admin (`201`/`409` ok), writes `/var/db/ohngea/url.txt` + `.init_done` sentinel | `freebsd/port/www/ohngea/files/ohngea-init.in:128-151,222-231` |
 | `ohngea-setup check`: service status + `GET /health` + `GET /api/v1/health` | `freebsd/port/www/ohngea/files/ohngea-setup:42-49` |
 | `ohngea-url`: prints `url.txt`, per-service status, `GET /health` | `freebsd/port/www/ohngea/files/ohngea-url:1-44` |
-| Backup endpoints: `GET /api/v1/backups`, `POST /api/v1/backups/db`, `POST /api/v1/backups/config`, `POST /api/v1/backups/restore`, `DELETE /api/v1/backups/{name}` | `rust/crates/pbx-api/src/backup.rs:352-369` |
-| `BACKUP_DIR` env (default: `$TMPDIR/pbx-backups`); `CONFIG_DIR` env (default: `config`) | `rust/crates/pbx-api/src/backup.rs:54-58,211` |
-| DB dump: real `pg_dump` when available, else **marker dump** (`-- pbx db backup …` comment) — endpoint still returns 201 | `rust/crates/pbx-api/src/backup.rs:132-170` |
-| Restore: only `*.sql` is applied; comment-only marker dumps are **no-ops reported as success** | `rust/crates/pbx-api/src/backup.rs:276-300` |
-| Restore: `*.tar.gz` (config) is **accepted with `{"restored": true}` but NEVER untarred/applied** (as of today) | `rust/crates/pbx-api/src/backup.rs:276-315` (no `.tar.gz` branch) |
-| Backup names: `{db\|config}-{domain}-{ts}.{sql\|tar.gz}`; traversal/absolute-path rejected, 128-char cap | `rust/crates/pbx-api/src/backup.rs:22-52` |
+| Backup endpoints: `GET /api/v1/backups`, `POST /api/v1/backups/db`, `POST /api/v1/backups/config`, `POST /api/v1/backups/restore`, `GET /api/v1/backups/{name}/download` (streamed 64 KiB chunks), `DELETE /api/v1/backups/{name}` | `rust/crates/pbx-api/src/backup.rs:1040-1062` |
+| `BACKUP_DIR` env (default: `$TMPDIR/pbx-backups`); `CONFIG_DIR` env (default: `config`, anchored at CWD when relative) | `rust/crates/pbx-api/src/backup.rs:202-223` |
+| DB dump: real `pg_dump` (postgres) else sqlite file copy — missing tool / failure / unusable output → `503`, no placeholder kept (partial file removed); `-- pbx` markers never written | `rust/crates/pbx-api/src/backup.rs:298-390` |
+| Restore `*.sql`: marker/empty/non-image → `422`, live DB untouched; postgres replays via `psql` (SQL fallback on psql failure), sqlite validates magic BEFORE copy | `rust/crates/pbx-api/src/backup.rs:740-874` |
+| Restore `*.tar.gz`: REALLY extracts into `CONFIG_DIR` — gzip-magic, streamed ≤10k-member listing, `..`/absolute/drive rejected, links/special nodes rejected, ≤512 MB compressed / ≤1 GB uncompressed, owner/perm bits dropped; violations → `422` (missing tar → `503`); `{"restored": true, "files": N}` | `rust/crates/pbx-api/src/backup.rs:144-200,470-737,875-889` |
+| `GET /api/v1/auth/failures`: tenant JWT only, no dedicated perm — intentional (observe-only 5m/1h aggregates; process-local, resets on restart) | `rust/crates/pbx-api/src/metrics.rs:114-134` |
+| Backup names: `{db\|config}-{domain}-{ts}.{sql\|tar.gz}`; traversal/absolute-path rejected, 128-char cap | `rust/crates/pbx-api/src/backup.rs:40-70` |
 | Migrator: `Migrator::up` on Postgres `DATABASE_URL`, **`.expect("postgres migrate on boot")` — panics on failure** | `rust/crates/pbx-api/src/routing_db.rs:42-45` |
 | `migrate_on_boot()` runs before serving (`main.rs`); seeds reference data idempotently; safe to reboot | `rust/crates/pbx-api/src/lib.rs:473-482`, `rust/crates/pbx-api/src/main.rs:29-30`, `rust/Dockerfile:31-33` |
-| Release binary exits 1 on missing/empty/`test-secret`/`dev-secret-change` `JWT_SECRET` | `rust/crates/pbx-api/src/main.rs:14-28` |
+| Release binary exits 1 on missing/empty/`test-secret`/`dev-secret-change`/`CHANGE_ME` `JWT_SECRET` | `rust/crates/pbx-api/src/main.rs:14-29` |
 | `XmlCache`: 60 s TTL, 1024-entry cap | `rust/crates/pbx-fs/src/cache.rs:5-8` |
 | Cache invalidation: full wipe (`invalidate_cache`), per-key (`invalidate_key`), prefix (`invalidate_prefix`) | `rust/crates/pbx-api/src/fs_xml.rs:17-47` |
 | ESL propagation is dial-fresh `try_api` (never mock) — failures only `warn!`, HTTP already succeeded | `rust/crates/pbx-api/src/fs_xml.rs:49-62` |
@@ -77,7 +78,7 @@ the API (directory/dialplan) or versioned in git (`docker/freeswitch/conf`).
    Vault / sealed envelope — never in git): `FS_JWT_SECRET` (≥32 random
    bytes, `openssl rand -hex 32`), `POSTGRES_PASSWORD`, `FS_ESL_PASSWORD`,
    `FS_XML_PASSWORD`. Also vault `LAN_IP` and `RUST_API_PORT` if
-   non-default. Release refuses weak `JWT_SECRET` (`main.rs:16-27`), so a
+   non-default. Release refuses weak `JWT_SECRET` (`main.rs:16-28`), so a
    missing vault entry fails loudly at boot, not silently at 2 a.m.
 5. **Low DNS TTL.** SIP/API A-record TTL 60–300 s well before any migration,
    so a re-imaged box with the same (or a new) IP converges fast.
@@ -198,7 +199,7 @@ sleep 8; curl -s $API/api/v1/freeswitch/status
 **Escalation:** FreeBSD: `service freeswitch status`, logs in
 `/var/log/freeswitch/`; `freeswitch -nonat -nf` in foreground to see the
 crash. If the API itself won't boot (`FATAL` in logs), it's a secret/env
-problem — see `rust/README.md` Production runbook + `main.rs:14-28`.
+problem — see `rust/README.md` Production runbook + `main.rs:14-29`.
 
 ### RB-3 — Database full / disk pressure
 
@@ -257,26 +258,33 @@ back, with eyes open about what the API restore endpoints actually do today.
 ```bash
 # 1) List what exists (domain-scoped by filename):
 curl -s $API/api/v1/backups
-# 2) MANDATORY marker check — API dumps are markers when pg_dump/tar were
-#    absent at backup time (backup.rs:132-170,208-230). Markers start with
-#    `-- pbx` and RESTORE AS NO-OPS while reporting success:
+# 2) Pre-T6 marker check — dumps written before the honesty contract
+#    (backup.rs:6-16) are `-- pbx …` stubs and now restore as 422, never
+#    silent success. Still eyeball the head before restoring:
 BACKUP_DIR="${BACKUP_DIR:-/tmp/pbx-backups}"
 head -c 200 "$BACKUP_DIR"/db-<domain>-<ts>.sql; echo
-# Real dump  → starts with PostgreSQL dump header / COPY / CREATE.
-# Marker     → "-- pbx db backup ..." (or "-- pbx sqlite backup ..."): DO NOT USE.
+# Real dump  → PostgreSQL header / COPY / CREATE, or `SQLite format 3`.
+# Marker     → "-- pbx db backup ..." (or "-- pbx sqlite backup ..."): DO NOT USE (422).
 # 3) Prefer a native pg_dump taken alongside the API dump:
 psql "postgresql://ohngea:${POSTGRES_PASSWORD}@db:5432/pbx_rust" -f /offbox/pbx_rust-<date>.sql
-# 4) Only if no native dump exists AND head -c 200 proves it's real SQL:
+# 4) Otherwise restore the API dump by name — markers/empty/corrupt now
+#    FAIL CLOSED (422, live DB untouched) instead of no-op success:
 curl -s -X POST $API/api/v1/backups/restore \
   -H 'Content-Type: application/json' -d '{"name":"db-<domain>-<ts>.sql"}'
-#    (marker .sql + comment-only content → success no-op, backup.rs:296-299)
-# 5) Config tarball WARNING: POST /api/v1/backups/restore accepts
-#    "config-<domain>-<ts>.tar.gz" with {"restored": true} but NEVER UNTARS
-#    OR APPLIES IT (no .tar.gz branch, backup.rs:276-315 as of today).
-#    Apply by hand and restart:
-mkdir -p /tmp/cfg-restore && tar -tzf "$BACKUP_DIR"/config-<domain>-<ts>.tar.gz | head
-tar -xzf "$BACKUP_DIR"/config-<domain>-<ts>.tar.gz -C /tmp/cfg-restore
-#    diff against $CONFIG_DIR / docker/freeswitch/conf, copy what's intended,
+#    postgres replays via psql (SQL fallback on psql failure, surfaced as
+#    `warning`); sqlite validates the image BEFORE overwriting the live DB
+#    (backup.rs:772-874).
+# 5) Config tarball: restore REALLY extracts into $CONFIG_DIR now
+#    (backup.rs:875-889) under caps — gzip-magic, ≤10k members,
+#    `..`/absolute/drive rejected, no links/special nodes, ≤512 MB
+#    compressed / ≤1 GB uncompressed, owner/permission bits dropped.
+#    Violations → 422 (nothing applied); missing tar → 503.
+#    Off-box a copy first via the download endpoint, then restore by name:
+curl -s -o /tmp/cfg-restore.tar.gz \
+  "$API/api/v1/backups/config-<domain>-<ts>.tar.gz/download"
+curl -s -X POST $API/api/v1/backups/restore \
+  -H 'Content-Type: application/json' -d '{"name":"config-<domain>-<ts>.tar.gz"}'
+#    diff the extracted tree against $CONFIG_DIR / docker/freeswitch/conf,
 #    then: docker compose -f rust/live-compose.yml restart rust-api freeswitch
 # 6) Verify: GET /health, GET /api/v1/system/upgrade (boot_migrate:true),
 #    spot-check extensions/gateways/dialplans, place a test call,
@@ -285,7 +293,7 @@ tar -xzf "$BACKUP_DIR"/config-<domain>-<ts>.tar.gz -C /tmp/cfg-restore
 
 **Escalation:** if no verified dump exists anywhere, stop and declare data
 loss — do NOT `POST /backups/restore` on a marker and call it recovered
-(the endpoint will say `restored:true` and change nothing). Rebuild empty via
+(the endpoint 422s and changes nothing). Rebuild empty via
 Option A §rebuild-sequence (Migrator recreates the schema; re-bootstrap the
 admin via `ohngea-init` / `POST /api/v1/domains/bootstrap`) and re-enter
 tenant data from provider CDR exports + phone configs.

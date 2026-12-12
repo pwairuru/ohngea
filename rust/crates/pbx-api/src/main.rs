@@ -17,7 +17,8 @@ async fn main() {
             Ok(s)
                 if !s.trim().is_empty()
                     && s.trim() != "test-secret"
-                    && s.trim() != "dev-secret-change" => {}
+                    && s.trim() != "dev-secret-change"
+                    && s.trim() != "CHANGE_ME" => {}
             _ => {
                 eprintln!(
                     "FATAL: JWT_SECRET must be set to a strong random value in release builds"

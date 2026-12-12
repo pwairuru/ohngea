@@ -103,6 +103,7 @@ export function Extensions() {
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<Ext | null>(null);
   const [form, setForm] = React.useState({ ...blank });
+  const [rotatedPw, setRotatedPw] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [csvOpen, setCsvOpen] = React.useState(false);
   const [csvText, setCsvText] = React.useState("extension,name\n1001,Alice\n1002,Bob");
@@ -139,10 +140,11 @@ export function Extensions() {
     return next;
   };
 
-  const openCreate = () => { setEditing(null); setForm({ ...blank }); setOpen(true); };
+  const openCreate = () => { setEditing(null); setForm({ ...blank }); setRotatedPw(null); setOpen(true); };
   const openEdit = (r: Ext) => {
     setEditing(r);
     setForm(fillFrom(r));
+    setRotatedPw(null);
     setOpen(true);
   };
 
@@ -151,7 +153,9 @@ export function Extensions() {
     try {
       const payload: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(form)) {
-        if (key === "password" && editing && value === "") continue;
+        // SIP credential is write-only via POST /extensions/{id}/rotate:
+        // PATCH rejects a `password` key with 422, so never send it here.
+        if (key === "password" && editing) continue;
         if (value === "") continue;
         payload[key] = value;
       }
@@ -180,6 +184,17 @@ export function Extensions() {
     try {
       await apiFetch(`/extensions/${r.extension_uuid}`, { method: "PATCH", body: JSON.stringify({ enabled: !r.enabled }) });
       reload();
+    } catch (err) {
+      toastError(err);
+    }
+  };
+
+  const rotatePassword = async () => {
+    if (!editing) return;
+    try {
+      const res = await apiFetch(`/extensions/${editing.extension_uuid}/rotate`, { method: "POST" });
+      setRotatedPw(res?.password ?? null);
+      toast(`Password rotated for extension ${editing.extension}`, { variant: "success" });
     } catch (err) {
       toastError(err);
     }
@@ -319,7 +334,18 @@ export function Extensions() {
             <h3 className="text-sm font-semibold">Account</h3>
             <div className="grid grid-cols-2 gap-2">
               <div><Label>Extension *</Label><Input value={String(form.extension)} onChange={(e) => set("extension", e.target.value)} placeholder="1001" /></div>
-              <div><Label>Password {editing ? "(blank keeps)" : "*"}</Label><Input type="password" value={String(form.password)} onChange={(e) => set("password", e.target.value)} /></div>
+              {!editing ? (
+                <div><Label>Password *</Label><Input type="password" value={String(form.password)} onChange={(e) => set("password", e.target.value)} /></div>
+              ) : (
+                <div>
+                  <Label>SIP password</Label>
+                  <div className="flex items-center gap-2">
+                    <Button variant="outline" size="sm" onClick={rotatePassword}>Rotate password</Button>
+                    {rotatedPw && <code className="rounded bg-muted px-1 font-mono text-xs">{rotatedPw}</code>}
+                  </div>
+                  {!rotatedPw && <p className="text-xs text-muted-foreground">Minted server-side via rotate; shown once.</p>}
+                </div>
+              )}
             </div>
             <div><Label>Display Name *</Label><Input value={String(form.effective_caller_id_name)} onChange={(e) => set("effective_caller_id_name", e.target.value)} placeholder="Alice Smith" /></div>
           </section>

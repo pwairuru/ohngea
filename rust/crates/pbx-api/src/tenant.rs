@@ -253,7 +253,7 @@ pub async fn require_fs_or_tenant(
     // or the debug fallback.
     // (Debug keeps them so `cargo test` and local boots work unset.)
     #[cfg(not(debug_assertions))]
-    if pass == "ClueCon" {
+    if pass.is_empty() || pass == "ClueCon" {
         tracing::error!(
             "FS XML auth misconfigured: factory default credentials are refused in release builds"
         );
