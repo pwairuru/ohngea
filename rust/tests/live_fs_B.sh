@@ -29,13 +29,20 @@ echo "=== live-B: compose up ==="
 docker compose -f rust/live-compose.yml up -d --build db rust-api freeswitch
 
 echo "=== live-B: wait for db healthy ==="
+DB_CID="$(docker compose -f rust/live-compose.yml ps -q db)"
 for _ in $(seq 1 60); do
-  if [ "$(docker inspect -f '{{.State.Health.Status}}' rust-db-1 2>/dev/null || echo starting)" = "healthy" ]; then
+  if [ "$(docker inspect -f '{{.State.Health.Status}}' "$DB_CID" 2>/dev/null || echo starting)" = "healthy" ]; then
     echo "db healthy"
     break
   fi
   sleep 2
 done
+[ "$(docker inspect -f '{{.State.Health.Status}}' "$DB_CID" 2>/dev/null || echo starting)" = "healthy" ] || {
+  echo "FAIL: db never became healthy"
+  docker compose -f rust/live-compose.yml ps
+  docker compose -f rust/live-compose.yml logs --tail=30 db
+  exit 1
+}
 
 echo "=== live-B: wait for rust-api /health on :$API_PORT ==="
 for _ in $(seq 1 60); do
