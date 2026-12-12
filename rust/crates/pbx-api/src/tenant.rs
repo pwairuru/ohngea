@@ -211,7 +211,7 @@ fn hex(c: u8) -> Option<u8> {
 fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
     // usize accumulator: a u8 accumulator would truncate length diffs that
     // are multiples of 256 (e.g. len 0 vs 256) back to equal.
-    let mut diff = (a.len() ^ b.len()) as usize;
+    let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
         diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
