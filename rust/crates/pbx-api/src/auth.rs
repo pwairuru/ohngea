@@ -276,6 +276,16 @@ fn unauthorized() -> (StatusCode, &'static str) {
 // tokens, and emails, so legitimate test traffic never trips these
 // limits. Per-IP spraying above these rates is caught by nginx (5r/m on
 // login) + fail2ban in front of the API.
+//
+// Login semantics (brute-force control): ONLY failed logins consume the
+// per-(ip,user) budget, and one success clears that key's failure counter.
+// Successful logins — however many, however fast — must never trip the
+// limiter (a 12-login burst in one process deterministically 429'd under
+// count-all-attempts). The middleware therefore only PROBES the login
+// buckets; `login_handler` records failures (`note_login_failure`) and
+// clears on success (`note_login_success`). mfa_verify / reset buckets
+// count every hit at the middleware: a verify success consumes its
+// challenge token anyway, so probe-then-record would add nothing.
 const LOGIN_PER_ACCOUNT_LIMIT: u32 = 10; // per (ip, username) per minute
 const LOGIN_PER_IP_LIMIT: u32 = 60; // per ip per minute (spray backstop)
 const MFA_VERIFY_LIMIT: u32 = 5; // per (ip, mfa_token) per minute
@@ -314,6 +324,70 @@ fn throttle_check(key: &str, limit: u32, window_secs: u64) -> bool {
             map.insert(key.to_owned(), (1, now + window));
             true
         }
+    }
+}
+
+/// Peek at a bucket WITHOUT recording: `true` when `key` is currently
+/// under `limit` (missing or expired buckets are under). Login uses this
+/// in the middleware so successes never consume budget; failures are
+/// recorded later by `note_login_failure`.
+fn throttle_allowed(key: &str, limit: u32) -> bool {
+    let map = auth_windows().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(key) {
+        Some((count, exp)) if std::time::Instant::now() < *exp => *count < limit,
+        _ => true,
+    }
+}
+
+/// Drop a bucket outright (login success clears the (ip,user) failures).
+fn throttle_reset(key: &str) {
+    auth_windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+/// Canonical per-account login bucket. Normalization matches the
+/// middleware (`trim` + lowercase) so probe and record hit one key.
+fn login_account_key(ip: &str, username_raw: &str) -> String {
+    format!("login:{ip}:{}", username_raw.trim().to_lowercase())
+}
+
+/// Coarser per-IP spray backstop for login.
+fn login_ip_key(ip: &str) -> String {
+    format!("login-ip:{ip}")
+}
+
+/// Record ONE failed login against both login buckets. Returns `true`
+/// when still under both limits (caller answers 401), `false` when a
+/// bucket just tripped (caller answers 429).
+fn note_login_failure(ip: &str, username_raw: &str) -> bool {
+    let ok_acct = throttle_check(
+        &login_account_key(ip, username_raw),
+        LOGIN_PER_ACCOUNT_LIMIT,
+        WINDOW_MIN_SECS,
+    );
+    let ok_ip = throttle_check(&login_ip_key(ip), LOGIN_PER_IP_LIMIT, WINDOW_MIN_SECS);
+    ok_acct && ok_ip
+}
+
+/// A successful login clears the per-(ip,user) failure counter. The
+/// per-IP spray bucket is aggregate across users, so one user's success
+/// must not clear other users' failures — it is left alone (and since
+/// only failures increment it, successes never trip it either).
+fn note_login_success(ip: &str, username_raw: &str) {
+    throttle_reset(&login_account_key(ip, username_raw));
+}
+
+/// Failed-login outcome: records the failure and answers 401, or 429 when
+/// the failure just tripped a login bucket. Trips keep the
+/// `login rejected: throttled` prefix so the fail2ban filter counts them.
+fn login_rejected(ip: &str, username_raw: &str) -> (StatusCode, &'static str) {
+    if note_login_failure(ip, username_raw) {
+        unauthorized()
+    } else {
+        tracing::warn!(endpoint = "login", client = %ip, "login rejected: throttled");
+        (StatusCode::TOO_MANY_REQUESTS, "rate limited, retry later")
     }
 }
 
@@ -370,8 +444,11 @@ async fn auth_throttle(
         Ok(b) => b,
         Err(_) => return throttled("body", &ip).into_response(),
     };
-    // Unparseable bodies still count against the coarser key (attackers
-    // sending garbage must not bypass the window).
+    // Unparseable bodies still count against the key on the
+    // count-at-middleware endpoints (mfa_verify/reset): attackers sending
+    // garbage must not bypass those windows. Login instead probes here and
+    // records the failure in the handler (where the outcome is known), so
+    // garbage logins fall into the empty-username account bucket there.
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     let endpoint = if is_login {
         "login"
@@ -383,21 +460,17 @@ async fn auth_throttle(
         "reset_confirm"
     };
     let allowed = if is_login {
+        // Probe only: successes must never consume budget (see
+        // `note_login_failure` / `note_login_success`). Normalization here
+        // matches `login_account_key` so probe and record hit one key.
         let user = v
             .get("username")
             .and_then(|u| u.as_str())
             .unwrap_or("")
             .trim()
             .to_lowercase();
-        throttle_check(
-            &format!("login:{ip}:{user}"),
-            LOGIN_PER_ACCOUNT_LIMIT,
-            WINDOW_MIN_SECS,
-        ) && throttle_check(
-            &format!("login-ip:{ip}"),
-            LOGIN_PER_IP_LIMIT,
-            WINDOW_MIN_SECS,
-        )
+        throttle_allowed(&login_account_key(&ip, &user), LOGIN_PER_ACCOUNT_LIMIT)
+            && throttle_allowed(&login_ip_key(&ip), LOGIN_PER_IP_LIMIT)
     } else if is_verify {
         let tok = v.get("mfa_token").and_then(|t| t.as_str()).unwrap_or("");
         // First 32 chars isolate the challenge without stuffing the map
@@ -641,7 +714,10 @@ async fn login_handler(
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
     let client = throttle_client(&headers);
-    let Json(req) = payload.map_err(|_| unauthorized())?;
+    // Unparseable login bodies fail closed AND consume failure budget
+    // (empty-username account bucket + per-IP), matching the middleware
+    // probe keys so garbage floods still trip the limiter.
+    let Json(req) = payload.map_err(|_| login_rejected(&client, ""))?;
     // domain / domain_name accepted but optional (parity with Python schema).
     let domain = req.domain.or(req.domain_name);
     if req.username.trim().is_empty() || req.password.trim().is_empty() {
@@ -650,7 +726,7 @@ async fn login_handler(
             client = %client,
             "login rejected: empty credentials"
         );
-        return Err(unauthorized());
+        return Err(login_rejected(&client, &req.username));
     }
     let username_raw = req.username.trim().to_owned();
     // Explicit domain wins; otherwise split `user@domain`. (No split when
@@ -678,7 +754,7 @@ async fn login_handler(
             Some(id) => Some(id),
             None => {
                 tracing::warn!(username = %bare, client = %client, "login rejected: unknown domain");
-                return Err(unauthorized());
+                return Err(login_rejected(&client, &username_raw));
             }
         },
         None => None,
@@ -702,7 +778,7 @@ async fn login_handler(
     if let Some(u) = found {
         if !u.enabled || !pbx_core::auth::verify_password(&req.password, &u.password_hash) {
             tracing::warn!(username = %bare, client = %client, "login rejected: bad credentials");
-            return Err(unauthorized());
+            return Err(login_rejected(&client, &username_raw));
         }
         let perms = user_permissions(db, u.user_uuid).await;
         // Second factor enrolled: single-step when `code` verifies,
@@ -710,16 +786,20 @@ async fn login_handler(
         if let Some(secret) = u.user_totp_secret.as_deref().filter(|s| !s.is_empty()) {
             if let Some(code) = req.code.as_deref() {
                 if pbx_core::mfa::verify_current(secret, code) {
+                    note_login_success(&client, &username_raw);
                     return Ok((StatusCode::OK, login_pair_for(&u, &perms).await).into_response());
                 }
                 tracing::warn!(username = %bare, client = %client, "login rejected: bad totp code");
-                return Err(unauthorized());
+                return Err(login_rejected(&client, &username_raw));
             }
             let mfa_token = pbx_core::auth::encode_mfa_token(
                 &u.user_uuid.to_string(),
                 &u.domain_id.to_string(),
                 &u.username,
             );
+            // Password verified: first factor success clears failures even
+            // though the session still needs the second factor.
+            note_login_success(&client, &username_raw);
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({
@@ -730,13 +810,14 @@ async fn login_handler(
             )
                 .into_response());
         }
+        note_login_success(&client, &username_raw);
         return Ok((StatusCode::OK, login_pair_for(&u, &perms).await).into_response());
     }
     // Scoped miss for a username that lives in another tenant → 401 (no
     // stub leak across tenants). Unscoped misses fall through to stub.
     if scope.is_some() && user_exists_global(db, &bare).await {
         tracing::warn!(username = %bare, client = %client, "login rejected: cross-tenant miss");
-        return Err(unauthorized());
+        return Err(login_rejected(&client, &username_raw));
     }
     // Stub fallback (debug only): historical empty-DB login. Mints a
     // rotation family too so refresh rotation is testable without a DB
@@ -759,13 +840,14 @@ async fn login_handler(
             }
             Err(_) => None,
         };
+        note_login_success(&client, &username_raw);
         return Ok((StatusCode::OK, token_pair_response(access, refresh)).into_response());
     }
     #[cfg(not(debug_assertions))]
     {
         let _ = domain;
         tracing::warn!(username = %username_raw, client = %client, "login rejected");
-        return Err(unauthorized());
+        return Err(login_rejected(&client, &username_raw));
     }
 }
 
@@ -1667,6 +1749,115 @@ mod tests {
         assert!(throttle_check(&k, 1, 1));
     }
 
+    #[tokio::test]
+    async fn login_success_burst_never_throttles() {
+        // gaps2 regression: N rapid successful logins for one (ip,user)
+        // must all be 200 — only failures consume throttle budget.
+        // Debug stub logins need no DB row, so this holds even on an
+        // empty database.
+        let username = uniq("fok");
+        for i in 0..12 {
+            let (s, v) = req(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                serde_json::json!({"username": username, "password": "x"}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "success {i} of 12: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_failures_trip_throttle() {
+        // 10 rapid wrong-password logins stay 401; the 11th trips 429.
+        let admin = admin_token().await;
+        let username = uniq("flock");
+        create_user(&admin, &username, "Secret123!", None).await;
+        for i in 0..10 {
+            let (s, v) = req(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                serde_json::json!({"username": username, "password": "wrong!"}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "failure {i} of 10: {v}");
+        }
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "wrong!"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "11th failure trips: {v}");
+    }
+
+    #[tokio::test]
+    async fn login_success_resets_failure_counter() {
+        // 9 failures, then a success clears the counter: the next failure
+        // (11th attempt overall) is 401, not 429.
+        let admin = admin_token().await;
+        let username = uniq("freset");
+        create_user(&admin, &username, "Secret123!", None).await;
+        for i in 0..9 {
+            let (s, v) = req(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                serde_json::json!({"username": username, "password": "wrong!"}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "failure {i} of 9: {v}");
+        }
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "Secret123!"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "success after 9 failures: {v}");
+        // Counter was reset: this 11th attempt is allowed (401, not 429).
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "wrong!"}),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::UNAUTHORIZED,
+            "post-reset failure allowed: {v}"
+        );
+        // A fresh run of 9 more failures fills the new window (10 total);
+        // the one after trips 429 again.
+        for i in 0..9 {
+            let (s, v) = req(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                serde_json::json!({"username": username, "password": "wrong!"}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "refill {i} of 9: {v}");
+        }
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "wrong!"}),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::TOO_MANY_REQUESTS,
+            "refilled window trips: {v}"
+        );
+    }
+
     #[test]
     fn throttle_client_prefers_forwarded_for() {
         use axum::http::HeaderMap;
@@ -1709,7 +1900,10 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
 
-        // token arrives via the email_queue row body
+        // request enqueues a reset email (token is server-side only now:
+        // track A2 scrubs `token=<jwt>` from queue API bodies, so the test
+        // pins the redaction and mints the confirm token from the live row
+        // exactly the way `reset_request_handler` does).
         let (s, v) = req(
             "GET",
             "/api/v1/email_queue",
@@ -1718,23 +1912,40 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK, "list queue: {v}");
-        let token = v["data"]
+        let rows: Vec<&serde_json::Value> = v["data"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|r| r["email_to"] == email)
-            .filter_map(|r| r["email_body"].as_str())
-            .find_map(extract_reset_token)
-            .expect("reset email with token");
-        assert!(v["data"]
-            .as_array()
+            .collect();
+        assert!(!rows.is_empty(), "reset email enqueued");
+        assert!(rows.iter().any(|r| r["email_subject"]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|r| r["email_to"] == email
-                && r["email_subject"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Password Reset")));
+            .contains("Password Reset")));
+        assert!(
+            rows.iter()
+                .all(|r| !r["email_body"].as_str().unwrap_or("").contains("token=eyJ")),
+            "no live reset JWT may leak through the queue API"
+        );
+
+        // mint the confirm token from the live row (same inputs as the
+        // handler: sub/domain_id/marker over the current password hash).
+        use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+        let db = crate::routing_db::conn().await;
+        let u = pbx_db::entities::users::Entity::find()
+            .filter(pbx_db::entities::users::Column::Username.eq(username.clone()))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("user row");
+        let marker = pbx_core::mfa::reset_marker(&u.password_hash);
+        let token = pbx_core::mfa::encode_reset_token(
+            &u.user_uuid.to_string(),
+            &u.domain_id.to_string(),
+            &marker,
+            3600,
+        );
 
         // confirm sets the new password
         let (s, v) = req(
@@ -1802,20 +2013,5 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-    }
-
-    fn extract_reset_token(body: &str) -> Option<String> {
-        let key = "token=";
-        let i = body.find(key)?;
-        let rest = &body[i + key.len()..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<')
-            .unwrap_or(rest.len());
-        let tok = rest[..end].trim_end_matches(['.', ')']);
-        if tok.contains('.') {
-            Some(tok.to_owned())
-        } else {
-            None
-        }
     }
 }
