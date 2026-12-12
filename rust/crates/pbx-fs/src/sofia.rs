@@ -27,6 +27,21 @@ pub struct SofiaProfileInput {
     pub challenge_realm: Option<String>,
     pub apply_inbound_acl: Option<String>,
     pub local_network_acl: Option<String>,
+    /// `wss-binding` (`:7443` or `IP:port`). Rendered only when set
+    /// (non-empty); mod_sofia ignores an empty value.
+    pub wss_binding: Option<String>,
+    /// `tls-cert-dir`: directory holding `agent.pem` / `cafile.pem`
+    /// (plus `wss.key` / `wss.crt` when set). Rendered only when set.
+    pub tls_cert_path: Option<String>,
+    /// Key material path carried for operator/cert-rotation tooling.
+    /// NOT rendered: mod_sofia has no `tls-key-path` profile param —
+    /// key material is read from `tls-cert-dir` (`agent.pem`,
+    /// `wss.key` / `wss.crt`).
+    pub tls_key_path: Option<String>,
+    /// `tls-only` (`mod_sofia` `profile->tls_only`): when `Some(true)`
+    /// the plain `sip-port` is not bound and only TLS is accepted.
+    /// Rendered only when set; `None` leaves any settings row alone.
+    pub sip_secure: Option<bool>,
     pub hold_music: Option<String>,
     pub record_path: Option<String>,
     /// Enabled `v_sip_profile_settings` rows (Lua: settings params).
@@ -265,6 +280,18 @@ pub fn build_sofia_xml_with_globals(
                 "local-network-acl",
                 p.local_network_acl.as_deref().unwrap_or("localnet.auto"),
             );
+            // TLS/WSS columns (T8): fixed params rendered only when the
+            // column is set; unset columns leave any same-named settings
+            // row untouched (see the precedence skip below).
+            if let Some(ws) = p.wss_binding.as_deref().filter(|s| !s.is_empty()) {
+                param(&mut w, "wss-binding", ws);
+            }
+            if let Some(dir) = p.tls_cert_path.as_deref().filter(|s| !s.is_empty()) {
+                param(&mut w, "tls-cert-dir", dir);
+            }
+            if let Some(secure) = p.sip_secure {
+                param(&mut w, "tls-only", if secure { "true" } else { "false" });
+            }
             if let Some(hm) = &p.hold_music {
                 param(&mut w, "hold-music", hm);
             }
@@ -293,8 +320,23 @@ pub fn build_sofia_xml_with_globals(
                 "hold-music",
                 "record-path",
             ];
+            // TLS/WSS column precedence (T8): a set column wins over a
+            // same-named settings row; unset columns leave settings rows
+            // untouched so existing output is byte-identical.
+            let wss_set = p.wss_binding.as_deref().is_some_and(|s| !s.is_empty());
+            let tls_dir_set = p.tls_cert_path.as_deref().is_some_and(|s| !s.is_empty());
+            let tls_only_set = p.sip_secure.is_some();
             for (name, value) in &p.settings {
                 if FIXED.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                if wss_set && name.eq_ignore_ascii_case("wss-binding") {
+                    continue;
+                }
+                if tls_dir_set && name.eq_ignore_ascii_case("tls-cert-dir") {
+                    continue;
+                }
+                if tls_only_set && name.eq_ignore_ascii_case("tls-only") {
                     continue;
                 }
                 param(&mut w, name, value);

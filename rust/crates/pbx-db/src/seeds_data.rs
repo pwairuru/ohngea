@@ -5,7 +5,7 @@
 //
 // Included by `seeds.rs` via `include!` — seed structs are in scope there.
 
-/// 68 rows from app/seeds/vars.py (fusionpbx vars.xml X-PRE-PROCESS).
+/// 69 rows from app/seeds/vars.py (fusionpbx vars.xml X-PRE-PROCESS).
 pub const VARS_SEED: &[VarSeed] = &[
     VarSeed {
         var_category: "Codecs",
@@ -610,10 +610,20 @@ pub const VARS_SEED: &[VarSeed] = &[
     VarSeed {
         var_category: "SIP",
         var_name: "sip_tls_version",
-        var_value: "tlsv1,tlsv1.1,tlsv1.2",
+        var_value: "tlsv1.2,tlsv1.3",
         var_command: Some("set"),
         var_enabled: true,
         var_order: 60,
+        var_description: None,
+        var_hostname: None,
+    },
+    VarSeed {
+        var_category: "SIP",
+        var_name: "sip_tls_ciphers",
+        var_value: "ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH",
+        var_command: Some("set"),
+        var_enabled: true,
+        var_order: 68,
         var_description: None,
         var_hostname: None,
     },

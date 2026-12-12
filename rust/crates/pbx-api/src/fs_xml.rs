@@ -742,8 +742,7 @@ async fn render_configuration(
 /// Tenant Bearer tokens stay scoped even when they carry `*` (a nil
 /// domain with anything less than `*` is still denied).
 fn is_fs_service(claims: &pbx_core::auth::Claims) -> bool {
-    claims.domain_id == uuid::Uuid::nil().to_string()
-        && claims.permissions.iter().any(|p| p == "*")
+    claims.domain_id == uuid::Uuid::nil().to_string() && claims.permissions.iter().any(|p| p == "*")
 }
 
 /// All domains as `{domain_id: domain_name}` (queue/agent `@domain`
@@ -912,6 +911,13 @@ async fn serve_sofia_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
             challenge_realm: p.challenge_realm.clone(),
             apply_inbound_acl: p.apply_inbound_acl.clone(),
             local_network_acl: p.local_network_acl.clone(),
+            // T8 TLS backend wiring: DB columns render as fixed params
+            // (column wins over same-named settings rows; NULL columns
+            // leave settings rows untouched).
+            wss_binding: p.wss_binding.clone(),
+            tls_cert_path: p.tls_cert_path.clone(),
+            tls_key_path: p.tls_key_path.clone(),
+            sip_secure: p.sip_secure,
             hold_music: p.hold_music.clone(),
             record_path: p.record_path.clone(),
             settings,
@@ -2152,11 +2158,8 @@ mod a3_tenant_scope_tests {
 
         // Nil tenant WITHOUT `*` is not the service identity: denied,
         // never another tenant's rows.
-        let (s, xml) = get_conf_as(
-            &claims_with(&uuid::Uuid::nil(), &["acl_read"]),
-            "acl.conf",
-        )
-        .await;
+        let (s, xml) =
+            get_conf_as(&claims_with(&uuid::Uuid::nil(), &["acl_read"]), "acl.conf").await;
         assert_eq!(
             s,
             StatusCode::NOT_FOUND,
@@ -2189,10 +2192,8 @@ mod a3_tenant_scope_tests {
         ensure_domain(db, tenant_b, &uniq("a3domE")).await;
         let name_a = uniq("a3aclA");
         let name_b = uniq("a3aclB");
-        let (list_a, nodes_a) =
-            seed_acl(db, tenant_a, &name_a, &[("allow", "10.10.0.0/16")]).await;
-        let (list_b, nodes_b) =
-            seed_acl(db, tenant_b, &name_b, &[("deny", "10.20.0.0/16")]).await;
+        let (list_a, nodes_a) = seed_acl(db, tenant_a, &name_a, &[("allow", "10.10.0.0/16")]).await;
+        let (list_b, nodes_b) = seed_acl(db, tenant_b, &name_b, &[("deny", "10.20.0.0/16")]).await;
 
         let (s, xml) = get_conf(&uuid::Uuid::nil(), "acl.conf").await;
         assert_eq!(s, StatusCode::OK, "service global view");

@@ -19,6 +19,9 @@
         <param name="disable-register" value="false"/>
         <param name="apply-inbound-acl" value="e2e-all"/>
         <param name="local-network-acl" value="localnet.auto"/>
+        <param name="tls-sip-port" value="5081"/>
+        <param name="tls-cert-dir" value="$${external_ssl_dir}"/>
+        <param name="wss-binding" value=":7443"/>
       </settings>
     </profile>
     <profile name="internal">
@@ -39,6 +42,9 @@
         <param name="disable-register" value="false"/>
         <param name="apply-inbound-acl" value="e2e-all"/>
         <param name="local-network-acl" value="localnet.auto"/>
+        <param name="tls-sip-port" value="5061"/>
+        <param name="tls-cert-dir" value="$${internal_ssl_dir}"/>
+        <param name="wss-binding" value=":7443"/>
       </settings>
     </profile>
   </profiles>

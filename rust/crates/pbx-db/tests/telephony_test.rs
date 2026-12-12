@@ -7,7 +7,7 @@
 //! - app/gateways/models.py:11-62 (36 fields, `register` column alias,
 //!   defaults expire 800 / retry 30 / context public / profile external)
 //! - app/sip_profiles/models.py:10-74 + app/seeds/sip_profiles.py
-//!   (4 profiles, 4 domains, 335 settings)
+//!   (4 profiles, 4 domains, 337 settings)
 //! - app/freeswitch/sofia_config.py (145 lines, `_build_sofia_xml` verbatim)
 //! - app/devices/models.py (provisioning models)
 
@@ -170,7 +170,7 @@ async fn dialplan_parent_plus_details_cascade_loads_4_plus_8() {
     let _ = dialplans::Column::Name;
 }
 
-// --- sip seeds: 4 profiles, 4 domains, 335 settings ---
+// --- sip seeds: 4 profiles, 4 domains, 337 settings ---
 
 #[test]
 fn sip_seed_counts_match_python() {
@@ -178,11 +178,11 @@ fn sip_seed_counts_match_python() {
     let domains: usize = SIP_PROFILE_SEED.iter().map(|p| p.domains.len()).sum();
     let settings: usize = SIP_PROFILE_SEED.iter().map(|p| p.settings.len()).sum();
     assert_eq!(domains, 4);
-    assert_eq!(settings, 335);
+    assert_eq!(settings, 337);
 }
 
 #[tokio::test]
-async fn sip_seed_loads_4_4_335_and_dedupes() {
+async fn sip_seed_loads_4_4_337_and_dedupes() {
     let db = connect_sqlite_memory().await.unwrap();
     create_schema(&db).await.unwrap();
     let domain_id = Uuid::now_v7();
@@ -193,12 +193,12 @@ async fn sip_seed_loads_4_4_335_and_dedupes() {
     let n = seed_sip_profiles(&db, domain_id).await.unwrap();
     assert_eq!(
         n,
-        4 + 4 + 335,
-        "4 profiles + 4 domains + 335 settings, got {n}"
+        4 + 4 + 337,
+        "4 profiles + 4 domains + 337 settings, got {n}"
     );
     assert_eq!(SipProfile::find().all(&db).await.unwrap().len(), 4);
     assert_eq!(SipDomain::find().all(&db).await.unwrap().len(), 4);
-    assert_eq!(SipSetting::find().all(&db).await.unwrap().len(), 335);
+    assert_eq!(SipSetting::find().all(&db).await.unwrap().len(), 337);
 
     // reseed is idempotent
     assert_eq!(seed_sip_profiles(&db, domain_id).await.unwrap(), 0);
@@ -310,6 +310,10 @@ fn sofia_xml_db_profile_mirrors_python_field_mapping() {
         local_network_acl: None, // -> localnet.auto
         hold_music: Some("$${hold_music}".to_owned()),
         record_path: None,
+        wss_binding: None,
+        tls_cert_path: None,
+        tls_key_path: None,
+        sip_secure: None,
         settings: vec![],
         domains: vec![],
         gateways: vec![],

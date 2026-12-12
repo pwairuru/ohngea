@@ -474,3 +474,75 @@ fn sofia_full_embeds_gateways_settings_domains_globals() {
         "{xml}"
     );
 }
+
+// ---- sofia TLS/WSS columns (T8 backend wiring) ----
+
+#[test]
+fn sofia_tls_columns_render_as_fixed_params_with_precedence() {
+    let p = pbx_fs::sofia::SofiaProfileInput {
+        name: "internal".to_owned(),
+        sip_port: 5060,
+        wss_binding: Some(":7443".to_owned()),
+        tls_cert_path: Some("/etc/freeswitch/tls".to_owned()),
+        tls_key_path: Some("/etc/freeswitch/tls/key.pem".to_owned()),
+        sip_secure: Some(true),
+        settings: vec![
+            ("wss-binding".to_owned(), ":9999".to_owned()),
+            ("tls-cert-dir".to_owned(), "/stale".to_owned()),
+            ("tls-only".to_owned(), "false".to_owned()),
+            ("auth-calls".to_owned(), "true".to_owned()),
+        ],
+        ..Default::default()
+    };
+    let xml = pbx_fs::sofia::build_sofia_xml(std::slice::from_ref(&p));
+    // Columns render as fixed params ...
+    assert!(
+        xml.contains("<param name=\"wss-binding\" value=\":7443\"/>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<param name=\"tls-cert-dir\" value=\"/etc/freeswitch/tls\"/>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<param name=\"tls-only\" value=\"true\"/>"),
+        "{xml}"
+    );
+    // ... and win over same-named settings rows (no duplicates) ...
+    assert!(!xml.contains(":9999"), "stale wss-binding leaked: {xml}");
+    assert!(!xml.contains("/stale"), "stale tls-cert-dir leaked: {xml}");
+    // ... while unrelated settings rows still pass through.
+    assert!(
+        xml.contains("<param name=\"auth-calls\" value=\"true\"/>"),
+        "{xml}"
+    );
+    // tls_key_path is carried, never rendered (no such FS param).
+    assert!(!xml.contains("tls-key-path"), "{xml}");
+    assert!(!xml.contains("key.pem"), "{xml}");
+}
+
+#[test]
+fn sofia_tls_columns_unset_leaves_settings_rows_alone() {
+    // NULL columns: legacy settings rows render exactly as before.
+    let p = pbx_fs::sofia::SofiaProfileInput {
+        name: "internal".to_owned(),
+        settings: vec![
+            ("tls-only".to_owned(), "false".to_owned()),
+            ("wss-binding".to_owned(), ":7443".to_owned()),
+        ],
+        ..Default::default()
+    };
+    let xml = pbx_fs::sofia::build_sofia_xml(std::slice::from_ref(&p));
+    assert!(
+        xml.contains("<param name=\"tls-only\" value=\"false\"/>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<param name=\"wss-binding\" value=\":7443\"/>"),
+        "{xml}"
+    );
+    assert!(
+        !xml.contains("tls-cert-dir"),
+        "unset tls_cert_path must not render: {xml}"
+    );
+}

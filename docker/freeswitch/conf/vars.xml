@@ -8,4 +8,14 @@
      (never commit it) — API-issued passwords always win. -->
 <include>
   <X-PRE-PROCESS cmd="set" data="sound_prefix=$${sounds_dir}/en/us/callie"/>
+  <!-- TLS/WSS backend (T8): mirrors the vars seed names. `*_ssl_enable`
+       default false — TLS listeners stay off until the operator stages
+       certs under the `*_ssl_dir` and flips the enable flag (no silent
+       behavior change). TLS 1.0/1.1 removed (tlsv1.2,tlsv1.3 only). -->
+  <X-PRE-PROCESS cmd="set" data="sip_tls_version=tlsv1.2,tlsv1.3"/>
+  <X-PRE-PROCESS cmd="set" data="sip_tls_ciphers=ALL:!ADH:!LOW:!EXP:!MD5:@STRENGTH"/>
+  <X-PRE-PROCESS cmd="set" data="external_ssl_enable=false"/>
+  <X-PRE-PROCESS cmd="set" data="external_ssl_dir=$${conf_dir}/tls"/>
+  <X-PRE-PROCESS cmd="set" data="internal_ssl_enable=false"/>
+  <X-PRE-PROCESS cmd="set" data="internal_ssl_dir=$${conf_dir}/tls"/>
 </include>

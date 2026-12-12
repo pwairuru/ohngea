@@ -83,7 +83,7 @@ pub const DIALPLAN_SEED: &[DialplanSeed] = &[
     },
 ];
 
-/// 4 profiles + 4 domains + 335 settings from app/seeds/sip_profiles.py.
+/// 4 profiles + 4 domains + 337 settings from app/seeds/sip_profiles.py.
 pub const SIP_PROFILE_SEED: &[SipProfileSeed] = &[
     SipProfileSeed {
         name: "external-ipv6",
@@ -706,6 +706,11 @@ pub const SIP_PROFILE_SEED: &[SipProfileSeed] = &[
             SipSettingSeed {
                 name: "zrtp-passthru",
                 value: Some("true"),
+                enabled: true,
+            },
+            SipSettingSeed {
+                name: "require-secure-rtp",
+                value: Some("false"),
                 enabled: true,
             },
             SipSettingSeed {
@@ -1816,6 +1821,11 @@ pub const SIP_PROFILE_SEED: &[SipProfileSeed] = &[
             SipSettingSeed {
                 name: "nat-options-ping",
                 value: Some("true"),
+                enabled: true,
+            },
+            SipSettingSeed {
+                name: "require-secure-rtp",
+                value: Some("false"),
                 enabled: true,
             },
         ],

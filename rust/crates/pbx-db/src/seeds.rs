@@ -356,7 +356,7 @@ pub async fn seed_dialplans(
 /// Seed per-domain SIP profiles + domains + settings. Mirrors
 /// `app/seeds/sip_profiles.py::seed_sip_profiles`.
 ///
-/// NOTE: all 335 setting rows are inserted verbatim (4 + 4 + 335 = 343 on a
+/// NOTE: all 337 setting rows are inserted verbatim (4 + 4 + 337 = 345 on a
 /// fresh seed). Python skips a repeat `setting_name` within one profile when
 /// it already exists in the DB; here a pre-existing profile keeps its rows
 /// untouched (reseed → 0), so duplicates from the fixture (e.g. two

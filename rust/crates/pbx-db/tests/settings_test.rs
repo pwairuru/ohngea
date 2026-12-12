@@ -1,5 +1,5 @@
 //! Batch 1 settings data layer — TDD RED.
-//! Ground truth: app/seeds/vars.py (68 rows), app/seeds/sofia.py (6 rows),
+//! Ground truth: app/seeds/vars.py (68 rows) + T8 sip_tls_ciphers (69 total), app/seeds/sofia.py (6 rows),
 //! app/seeds/default_settings.py (1338 rows), app/seeds/domain_settings.py (14 rows).
 
 use pbx_db::entities::default_settings::{self, Entity as DefaultSettings};
@@ -20,11 +20,11 @@ fn now_ts() -> chrono::DateTime<chrono::Utc> {
 }
 
 #[test]
-fn vars_seed_has_68_rows_matching_python() {
+fn vars_seed_has_69_rows_matching_python_plus_tls_ciphers() {
     assert_eq!(
         VARS_SEED.len(),
-        68,
-        "must mirror app/seeds/vars.py VARS count"
+        69,
+        "68 app/seeds/vars.py VARS + T8 sip_tls_ciphers"
     );
 }
 
@@ -84,14 +84,14 @@ fn set_tenant_sql_emits_set_local_app_domain_uuid() {
 }
 
 #[tokio::test]
-async fn vars_68_rows_loadable_and_dedupe_key_enforced() {
+async fn vars_69_rows_loadable_and_dedupe_key_enforced() {
     let db = connect_sqlite_memory().await.unwrap();
     create_schema(&db).await.unwrap();
     let domain_id = Uuid::now_v7();
 
     let n = seed_vars(&db, domain_id).await.unwrap();
-    assert_eq!(n, 68);
-    assert_eq!(Vars::find().all(&db).await.unwrap().len(), 68);
+    assert_eq!(n, 69);
+    assert_eq!(Vars::find().all(&db).await.unwrap().len(), 69);
 
     // idempotent reseed inserts nothing
     let n2 = seed_vars(&db, domain_id).await.unwrap();
@@ -292,7 +292,7 @@ async fn concurrent_seed_on_boot_leaves_vars_nonempty() {
         .unwrap()
         .len();
     assert_eq!(
-        n, 68,
+        n, 69,
         "vars must be fully seeded after concurrent boot, got {n}"
     );
 }
