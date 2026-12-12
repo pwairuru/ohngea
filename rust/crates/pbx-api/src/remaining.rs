@@ -72,16 +72,66 @@ async fn list_tones(Extension(claims): Extension<pbx_core::auth::Claims>) -> imp
     Json(serde_json::json!({"data": data, "total": total})).into_response()
 }
 
-async fn list_active_calls() -> impl IntoResponse {
-    let chans = pbx_fs::esl::mock_channels();
-    let data: Vec<Value> = chans
-        .iter()
-        .map(|c| {
-            serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state})
-        })
-        .collect();
+async fn list_active_calls(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    // Honest live path (T7): live `show channels as json` unioned with the
+    // mock transport, every row labeled with `source`. `?mock=1` forces the
+    // legacy mock-only view. FS-down default is the labeled union
+    // (`source: "mock-fallback"`, `stale: true`) — never silent mock data
+    // masquerading as live state (keeps e2e originate→list green offline).
+    let mock_only = q
+        .get("mock")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let client = esl();
+    let live: Option<Vec<pbx_fs::esl::MockChannel>> = if mock_only {
+        None
+    } else {
+        pbx_fs::esl::live_channels(&client)
+    };
+    let (connected, source) = if mock_only {
+        (false, "mock")
+    } else if live.is_some() {
+        (true, "live")
+    } else {
+        (false, "mock-fallback")
+    };
+    let stale = !connected && !mock_only;
+    let mut seen = std::collections::HashSet::new();
+    let mut uuids: Vec<String> = Vec::new();
+    let mut data: Vec<Value> = Vec::new();
+    if let Some(chans) = live.as_ref() {
+        for c in chans {
+            seen.insert(c.uuid.clone());
+            uuids.push(c.uuid.clone());
+            data.push(serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state, "source": "live"}));
+        }
+    }
+    if mock_only || live.is_none() {
+        for c in pbx_fs::esl::mock_channels() {
+            if seen.insert(c.uuid.clone()) {
+                uuids.push(c.uuid.clone());
+                data.push(serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state, "source": "mock"}));
+            }
+        }
+    }
+    let (ages, oldest) = observe_channel_ages(&uuids);
+    for row in &mut data {
+        if let Some(id) = row.get("call_id").and_then(|v| v.as_str()) {
+            if let Some(age) = ages.get(id) {
+                row["age_secs"] = serde_json::json!(*age);
+            }
+        }
+    }
     let total = data.len();
-    Json(serde_json::json!({"data": data, "total": total}))
+    Json(serde_json::json!({
+        "data": data,
+        "total": total,
+        "connected": connected,
+        "source": source,
+        "stale": stale,
+        "oldest_leg_age_secs": oldest,
+    }))
 }
 
 async fn list_active_conferences() -> impl IntoResponse {
@@ -252,17 +302,261 @@ async fn conference_member_action(
         .into_response()
 }
 
-async fn list_registrations() -> impl IntoResponse {
-    // Mirrors `show registrations as json` over ESL; mock transport here.
-    let regs = pbx_fs::esl::mock_registrations();
-    let data: Vec<Value> = regs
-        .iter()
-        .map(|(user, contact)| {
-            serde_json::json!({"reg_user": user, "contact": contact, "status": "Registered"})
-        })
-        .collect();
+// ---- live-channel age tracker (T7: `oldest-leg age`) ----
+//
+// `MockChannel` carries no start timestamp and `pbx-fs` is outside T7
+// scope, so first-seen times are tracked here process-locally: each poll
+// stamps newly seen uuids, drops vanished ones, and reports per-leg age +
+// the oldest age. Ages are "observed for ≥N s" (polling lower bound), not
+// exact call durations — documented on the response via `stale`/docs.
+static CHANNEL_SEEN: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn channel_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
+{
+    CHANNEL_SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Stamp `uuids` as seen-now on first sight; return per-uuid age secs +
+/// oldest age (None when empty).
+pub(crate) fn observe_channel_ages(
+    uuids: &[String],
+) -> (std::collections::HashMap<String, u64>, Option<u64>) {
+    let now = std::time::Instant::now();
+    let mut map = channel_seen().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 4096 {
+        let cutoff = now - std::time::Duration::from_secs(3600);
+        map.retain(|_, t| *t > cutoff);
+    }
+    for id in uuids {
+        map.entry(id.clone()).or_insert(now);
+    }
+    map.retain(|k, _| uuids.contains(k));
+    let mut ages = std::collections::HashMap::new();
+    let mut oldest: Option<u64> = None;
+    for id in uuids {
+        if let Some(t) = map.get(id) {
+            let age = now.duration_since(*t).as_secs();
+            ages.insert(id.clone(), age);
+            oldest = Some(oldest.map_or(age, |m: u64| m.max(age)));
+        }
+    }
+    (ages, oldest)
+}
+
+// ---- live registrations parse (T7) ----
+
+/// One parsed `show registrations as json` row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RegEntry {
+    pub reg_user: String,
+    pub contact: String,
+    pub profile: Option<String>,
+    pub expires_secs: Option<i64>,
+}
+
+fn reg_string(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        let hit = obj.get(*k).or_else(|| {
+            obj.iter()
+                .find(|(kk, _)| kk.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v)
+        });
+        if let Some(v) = hit {
+            let s = if let Some(s) = v.as_str() {
+                s.trim().to_owned()
+            } else if v.is_null() {
+                continue;
+            } else {
+                v.to_string().trim().trim_matches('"').to_owned()
+            };
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn reg_entry_from_value(v: &Value) -> Option<RegEntry> {
+    let obj = v.as_object()?;
+    let reg_user = reg_string(obj, &["reg_user", "user", "username", "sip_user"])?;
+    let contact = reg_string(obj, &["contact", "contact_str", "network_ip"]).unwrap_or_default();
+    let profile = reg_string(obj, &["profile", "sofia_profile", "profile_name"]);
+    let expires_secs =
+        reg_string(obj, &["expires", "expires_in", "expiry"]).and_then(|s| s.parse::<i64>().ok());
+    Some(RegEntry {
+        reg_user,
+        contact,
+        profile,
+        expires_secs,
+    })
+}
+
+/// Tolerant parse of `show registrations as json`: accepts
+/// `{"rows":[...]}`, `{"data":[...]}`, or a bare array; skips non-object
+/// noise. Falls back to a balanced-`{...}` object scan when the body is not
+/// valid JSON (ESL framing leftovers).
+pub(crate) fn parse_show_registrations_json(text: &str) -> Vec<RegEntry> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |v: &Value| {
+        if let Some(e) = reg_entry_from_value(v) {
+            if seen.insert(e.reg_user.clone()) {
+                out.push(e);
+            }
+        }
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        let rows = if let Some(a) = v.get("rows").and_then(|r| r.as_array()) {
+            Some(a)
+        } else if let Some(a) = v.get("data").and_then(|r| r.as_array()) {
+            Some(a)
+        } else {
+            v.as_array()
+        };
+        if let Some(rows) = rows {
+            for r in rows {
+                push(r);
+            }
+            return out;
+        }
+    }
+    // Non-JSON fallback: scan balanced `{...}` objects like
+    // `parse_show_channels_json` and parse each candidate.
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => stack.push(i),
+            '}' => {
+                if let Some(s) = stack.pop() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text[s..=i]) {
+                        push(&v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Live registration snapshot: `(entries, fs_up)`. `fs_up` is false when
+/// ESL is unreachable (caller falls back to labeled mock data / empty).
+pub(crate) async fn live_registrations() -> (Vec<RegEntry>, bool) {
+    match esl().try_api("show registrations as json") {
+        Some(reply) => (parse_show_registrations_json(&reply), true),
+        None => (Vec::new(), false),
+    }
+}
+
+/// Union channel count for `/metrics` (no auth context): live + mock
+/// deduped by uuid. Returns `(channels, fs_up)`.
+pub(crate) async fn live_union_channel_count() -> (usize, bool) {
+    let client = esl();
+    match pbx_fs::esl::live_channels(&client) {
+        Some(live) => {
+            let mut seen: std::collections::HashSet<String> =
+                live.iter().map(|c| c.uuid.clone()).collect();
+            let mut n = live.len();
+            for c in pbx_fs::esl::mock_channels() {
+                if seen.insert(c.uuid.clone()) {
+                    n += 1;
+                }
+            }
+            (n, true)
+        }
+        None => (pbx_fs::esl::mock_channels().len(), false),
+    }
+}
+
+/// Union registration count for `/metrics`: live + mock deduped by user.
+/// Returns `(registrations, fs_up)`.
+pub(crate) async fn live_union_registration_count() -> (usize, bool) {
+    let (live, up) = live_registrations().await;
+    if !up {
+        return (pbx_fs::esl::mock_registrations().len(), false);
+    }
+    let mut seen: std::collections::HashSet<String> =
+        live.iter().map(|e| e.reg_user.clone()).collect();
+    let mut n = live.len();
+    for u in pbx_fs::esl::mock_registrations().keys() {
+        if seen.insert(u.clone()) {
+            n += 1;
+        }
+    }
+    (n, true)
+}
+
+async fn list_registrations(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    // Honest live path (T7): live `show registrations` + per-profile counts
+    // + `stale` flag. `?mock=1` forces the legacy mock-only view; default
+    // FS-down is the labeled union (`mock-fallback`, `stale: true`).
+    let mock_only = q
+        .get("mock")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (live, fs_up) = if mock_only {
+        (Vec::new(), false)
+    } else {
+        live_registrations().await
+    };
+    let (connected, source) = if mock_only {
+        (false, "mock")
+    } else if fs_up {
+        (true, "live")
+    } else {
+        (false, "mock-fallback")
+    };
+    let stale = !connected && !mock_only;
+    let mut seen = std::collections::HashSet::new();
+    let mut data: Vec<Value> = Vec::new();
+    for e in &live {
+        seen.insert(e.reg_user.clone());
+        data.push(serde_json::json!({
+            "reg_user": e.reg_user,
+            "contact": e.contact,
+            "status": "Registered",
+            "profile": e.profile,
+            "expires_secs": e.expires_secs,
+            "source": "live",
+        }));
+    }
+    if mock_only || !fs_up {
+        for (user, contact) in pbx_fs::esl::mock_registrations() {
+            if seen.insert(user.clone()) {
+                data.push(serde_json::json!({
+                    "reg_user": user,
+                    "contact": contact,
+                    "status": "Registered",
+                    "profile": None::<String>,
+                    "expires_secs": None::<i64>,
+                    "source": "mock",
+                }));
+            }
+        }
+    }
+    let mut by_profile: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for row in &data {
+        let p = row
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        *by_profile.entry(p).or_insert(0) += 1;
+    }
     let total = data.len();
-    Json(serde_json::json!({"data": data, "total": total}))
+    Json(serde_json::json!({
+        "data": data,
+        "total": total,
+        "connected": connected,
+        "source": source,
+        "stale": stale,
+        "by_profile": by_profile,
+    }))
 }
 
 #[tracing::instrument(fields(uid = %uid))]
@@ -608,6 +902,10 @@ pub fn remaining_router() -> Router {
             axum::routing::get(list_active_calls),
         )
         .route(
+            "/api/v1/active_calls/",
+            axum::routing::get(list_active_calls),
+        )
+        .route(
             "/api/v1/active_calls/{id}",
             axum::routing::get(get_active_call),
         )
@@ -634,6 +932,10 @@ pub fn remaining_router() -> Router {
         )
         .route(
             "/api/v1/registrations",
+            axum::routing::get(list_registrations),
+        )
+        .route(
+            "/api/v1/registrations/",
             axum::routing::get(list_registrations),
         )
         .route(
@@ -709,4 +1011,46 @@ pub fn remaining_router() -> Router {
             ),
         )
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{observe_channel_ages, parse_show_registrations_json};
+
+    #[test]
+    fn registrations_parse_rows_shape() {
+        let body = r#"{"rows":[{"reg_user":"1001","contact":"sip:1001@10.0.0.1","profile":"internal","expires":300},{"reg_user":"1002","contact":"sip:1002@10.0.0.2"}]}"#;
+        let regs = parse_show_registrations_json(body);
+        assert_eq!(regs.len(), 2);
+        assert_eq!(regs[0].reg_user, "1001");
+        assert_eq!(regs[0].profile.as_deref(), Some("internal"));
+        assert_eq!(regs[0].expires_secs, Some(300));
+        assert_eq!(regs[1].profile, None);
+    }
+
+    #[test]
+    fn registrations_parse_bare_array_and_dedupe() {
+        let body = r#"[{"user":"1001","contact":"a"},{"user":"1001","contact":"b"}]"#;
+        let regs = parse_show_registrations_json(body);
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].contact, "a");
+    }
+
+    #[test]
+    fn registrations_parse_garbage_is_empty_not_panic() {
+        assert!(parse_show_registrations_json("-ERR no such command").is_empty());
+        assert!(parse_show_registrations_json("").is_empty());
+    }
+
+    #[test]
+    fn channel_ages_track_oldest_and_prune() {
+        let id = format!("age-test-{}", uuid::Uuid::now_v7());
+        let (ages, oldest) = observe_channel_ages(std::slice::from_ref(&id));
+        assert_eq!(ages.get(&id), Some(&0));
+        assert_eq!(oldest, Some(0));
+        // Vanished uuids are pruned: empty poll yields no ages.
+        let (ages, oldest) = observe_channel_ages(&[]);
+        assert!(ages.is_empty());
+        assert_eq!(oldest, None);
+    }
 }

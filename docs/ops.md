@@ -53,7 +53,58 @@ sofia profile internal wss-binding:7443 + cert
 - Topnav `WebPhoneButton` (`data-testid="webphone-btn"`, `Phone` icon, registration dot `webphone-registration-dot` gray/yellow/green/red) + `Dialog` popup `webphone-config-form` vs `webphone-dialpad` (`dial-input`, `call-btn` disabled when empty, `hangup-btn`, `incoming-banner`, 44px touch).
 - `WebPhoneDock` fixed bottom-right `data-testid="webphone-dock"` (`dock-expand` collapsed timer/status) expands to panel via `onExpand`; full page `/phone` behind `RequireAuth` `data-testid="phone-page"` `grid md:grid-cols-2 gap-4` left `WebPhonePanel embedded` right placeholder `Queue controls coming Phase2 — see /call_centers for queue config. History summary + agent status here in Phase2.` (Phase2 queue/transfer deferred, no DB migration).
 
-## Monitoring
-- `/health` liveness, `/api/v1/health` version, `/api/internal/freeswitch/health`.
-- `audit` middleware logs `METHOD path -> status ms` + `X-Request-Duration-ms`.
+## Monitoring (T7 honesty)
+
+- Liveness: `GET /health` (always 200 `{"status":"ok"}` — process alive, no
+  dependency checks; semantics frozen, do NOT gate deploys on it alone).
+- Readiness: `GET /api/v1/readyz` (unauthenticated, k8s/LB probe) — DB
+  `SELECT 1` + live ESL `status` probe combined. 200 only when BOTH are up
+  (`{"ready":true,...}`), else 503 `{"ready":false,"db":{...},"freeswitch":{...}}`.
+- Prometheus: `GET /metrics` (`text/plain; version=0.0.4`, unauthenticated):
+  `pbx_fs_connected`, `pbx_db_connected`, `pbx_registrations`,
+  `pbx_channels`, `pbx_cdr_lag_secs` (`-1` = unknown/empty, never fake 0),
+  `pbx_http_5xx_total`, `pbx_login_rejected_total`, `process_uptime_secs`.
+- Freshness: `GET /api/v1/cdr/lag` (tenant-authed) — newest CDR vs now
+  (`latest_stamp` + `timestamp_source` = `end_stamp|start_stamp|cdr_uuid_v7`;
+  the table has no `created_at`, so v7-UUID time is the ingest proxy),
+  `malformed_share`, `imports_15m`.
+- Auth abuse: `GET /api/v1/auth/failures` (tenant-authed) — process-local
+  5m/1h rejection counters by username + IP (`total_recorded` all-time).
+  Resets on restart / per-replica (no shared store yet).
+- Gateways: `GET /api/v1/gateways/status` (tenant-authed, `gateway_view`) —
+  per-gateway `sofia status gateway <name>` reg state (`reg_state` =
+  `REGISTERED|UNREGISTERED|REGISTERING|FAILED|DOWN|UNKNOWN`; read-only ESL,
+  never reload/rescan/kill). FS down → all `UNKNOWN` + `connected:false`.
+- Live state honesty: `GET /api/v1/active_calls` and
+  `GET /api/v1/registrations` serve live ESL (`show channels as json` /
+  `show registrations as json`) with per-row `source:"live"|"mock"`,
+  top-level `connected` + `stale` flags, `oldest_leg_age_secs` (first-seen
+  lower bound) and `by_profile` respectively. `?mock=1` forces the legacy
+  mock-only view. Default FS-down is the labeled union
+  (`source:"mock-fallback"`, `stale:true`) — never silent mock data.
+- Truth in errors: count/aggregation paths (`/api/v1/system/*`,
+  `/api/v1/analytics/*`, `/api/v1/cdr/stats|statistics|extension_summary|export|archive|lag`,
+  `/api/v1/gateways/status`) answer **503 `{"detail":...}`** on DB failure
+  instead of silent `0`/empty.
+- Latency + tracing: status probes report measured `latency_ms` (real
+  `Instant` around the ESL round-trip); every response carries `x-request-id`
+  (echoed or UUIDv7-minted) and the access log records
+  `method/path/status/latency_ms/request_id` (`error!` on 5xx).
+- NOTE: the only `/api/internal/*` route is
+  `POST /api/internal/freeswitch/xml` (mod_xml_cdr + FS xml_curl directory/
+  dialplan/configuration). There is NO `/api/internal/freeswitch/health`.
 - CDR spill via `cdr_pg_csv` spool if PG down, replay into correct partition on recovery.
+
+### Pager runbook (alert → endpoint → threshold → action)
+
+| Alert | Endpoint | Threshold | Action |
+|---|---|---|---|
+| API down | `GET /api/v1/readyz` | `ready:false` or 503 > 2 min | Check `db.ok` vs `freeswitch.connected`; restart API pod only if `db.ok:true` + FS up (else fix dep first) |
+| DB unreachable | `GET /metrics` `pbx_db_connected` | `== 0` for 5 min | Fail over / restore Postgres; API 503s on counts paths meanwhile (by design) |
+| FS disconnected | `GET /metrics` `pbx_fs_connected` | `== 0` for 5 min | `fs_cli -x status`; ESL `8021` + `FS_ESL_PASSWORD`; live endpoints serve labeled fallback meanwhile |
+| CDR ingest stalled | `GET /metrics` `pbx_cdr_lag_secs` / `GET /api/v1/cdr/lag` | `> 900` for 15 min (or `imports_15m == 0` in business hours) | Verify mod_xml_cdr `gateway-url` + FS→API reachability; check `malformed_share` spike (bad XML) |
+| 5xx spike | `GET /metrics` `pbx_http_5xx_total` | rate `> 0.05/s` for 5 min | Correlate `x-request-id` in logs; check `readyz` + DB |
+| Auth attack | `GET /api/v1/auth/failures` | `window_5m > 50` or single IP `> 20/5m` | Block IP at edge (nginx/fail2ban own the throttle — A4; API counters are observe-only), rotate creds if a user spikes |
+| Gateway down | `GET /api/v1/gateways/status` | any `reg_state` in `FAILED/DOWN/UNREGISTERED` > 10 min | `sofia status gateway <name>` from fs_cli; check creds/network; `rescan` (writes stay operator-initiated) |
+| Stale snapshots | `GET /api/v1/registrations` | `stale:true` > 10 min | Same as FS-disconnected path; treat counts as last-known |
+| Process restart loop | `GET /metrics` `process_uptime_secs` | resets / `< 300` repeatedly | CrashLoop: inspect logs for panic/OOM before redeploy |

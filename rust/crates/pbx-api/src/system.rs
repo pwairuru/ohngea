@@ -61,37 +61,38 @@ fn mem_kb() -> Option<(u64, u64)> {
     Some((total?, avail?))
 }
 
-async fn metrics_body(claims: &pbx_core::auth::Claims) -> serde_json::Value {
+async fn metrics_body(claims: &pbx_core::auth::Claims) -> Result<serde_json::Value, String> {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(claims);
-    // Concrete per-table counts (sqlite + postgres portable).
+    // Concrete per-table counts (sqlite + postgres portable). No silent
+    // zeros: any DB failure surfaces as 503 `{detail}` (T7 honesty).
     let extensions_n = pbx_db::entities::extensions::Entity::find()
         .filter(pbx_db::entities::extensions::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
+        .map_err(|e| format!("extensions count failed: {e}"))?;
     let devices_n = pbx_db::entities::devices::Entity::find()
         .filter(pbx_db::entities::devices::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
+        .map_err(|e| format!("devices count failed: {e}"))?;
     let gateways_n = pbx_db::entities::gateways::Entity::find()
         .filter(pbx_db::entities::gateways::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
+        .map_err(|e| format!("gateways count failed: {e}"))?;
     let sip_n = pbx_db::entities::sip_profiles::Entity::find()
         .filter(pbx_db::entities::sip_profiles::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
+        .map_err(|e| format!("sip_profiles count failed: {e}"))?;
     let cdr_n = pbx_db::entities::cdr::Entity::find()
         .filter(pbx_db::entities::cdr::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
+        .map_err(|e| format!("cdr count failed: {e}"))?;
     let (mem_total, mem_avail) = mem_kb().unwrap_or((0, 0));
-    serde_json::json!({
+    Ok(serde_json::json!({
         "hostname": hostname(),
         "load_avg": load_avg(),
         "uptime_secs": boot_instant().elapsed().as_secs(),
@@ -103,24 +104,39 @@ async fn metrics_body(claims: &pbx_core::auth::Claims) -> serde_json::Value {
             "sip_profiles": sip_n,
             "cdr": cdr_n,
         },
-    })
+    }))
+}
+
+fn db_unavailable(detail: String) -> axum::response::Response {
+    crate::metrics::record_http_status(503);
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"detail": detail})),
+    )
+        .into_response()
 }
 
 async fn system_metrics(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
-    let mut body = metrics_body(&claims).await;
+) -> impl IntoResponse {
+    let mut body = match metrics_body(&claims).await {
+        Ok(b) => b,
+        Err(detail) => return db_unavailable(detail),
+    };
     body["_links"] = serde_json::json!({
         "self": {"href": "/api/v1/system/metrics"},
         "info": {"href": "/api/v1/system/info"},
     });
-    Json(body)
+    Json(body).into_response()
 }
 
 async fn system_info(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
-    let mut body = metrics_body(&claims).await;
+) -> impl IntoResponse {
+    let mut body = match metrics_body(&claims).await {
+        Ok(b) => b,
+        Err(detail) => return db_unavailable(detail),
+    };
     body["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
     body["crates"] = serde_json::json!({
         "pbx-api": env!("CARGO_PKG_VERSION"),
@@ -135,15 +151,18 @@ async fn system_info(
         "metrics": {"href": "/api/v1/system/metrics"},
         "status": {"href": "/api/v1/system/status"},
     });
-    Json(body)
+    Json(body).into_response()
 }
 
 async fn system_status(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     // Reuse the honest FS probe shape (connected flag, never stubbed "ok").
     let fs = crate::fs_status_probe();
-    let metrics = metrics_body(&claims).await;
+    let metrics = match metrics_body(&claims).await {
+        Ok(b) => b,
+        Err(detail) => return db_unavailable(detail),
+    };
     Json(serde_json::json!({
         "freeswitch": fs,
         "system": {
@@ -159,6 +178,7 @@ async fn system_status(
             "metrics": {"href": "/api/v1/system/metrics"},
         },
     }))
+    .into_response()
 }
 
 pub fn system_router() -> Router {
@@ -205,10 +225,13 @@ async fn system_events(
     }
     let fs = crate::fs_status_probe();
     let db = crate::routing_db::conn().await;
-    let guard_n = pbx_db::entities::event_guard_logs::Entity::find()
+    let guard_n = match pbx_db::entities::event_guard_logs::Entity::find()
         .count(db)
         .await
-        .unwrap_or(0);
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("event_guard_logs count failed: {e}")),
+    };
     Json(serde_json::json!({
         "transport": "esl",
         "freeswitch": fs,
@@ -216,4 +239,19 @@ async fn system_events(
         "_links": {"self": {"href": "/api/v1/system/events"}},
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::db_unavailable;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn db_unavailable_is_503() {
+        let res = db_unavailable("extensions count failed: boom".to_owned());
+        assert_eq!(
+            res.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

@@ -4,12 +4,12 @@
 //!
 //! Order: models → schemas → handlers.
 //!
-//! Portable aggregation: all grouping happens in Rust over SeaORM rows
-//! (sqlite + postgres compatible — no `date_trunc` raw SQL). The Rust
-//! `cdr` table carries no timestamps, so time buckets attribute live rows
-//! to the current period. Empty tables yield zeros — never 500.
+//! CDR table carries no `created_at` and (via tolerant ingest) often no
+//! stamps at all, so time buckets attribute live rows to the current period.
+//! Empty tables yield zeros — never 500 — but DB *failures* surface as
+//! 503 `{detail}` (T7 honesty: no silent zeros on broken queries).
 
-use axum::{Extension as AxExtension, Json, Router};
+use axum::{http::StatusCode, response::IntoResponse, Extension as AxExtension, Json, Router};
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect};
 use std::collections::HashMap;
 
@@ -26,15 +26,20 @@ struct CdrAgg {
     direction: Option<String>,
 }
 
-async fn tenant_count(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> u64 {
+async fn tenant_count(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+) -> Result<u64, sea_orm::DbErr> {
     cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0)
 }
 
-async fn tenant_narrow(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> Vec<CdrAgg> {
+async fn tenant_narrow(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+) -> Result<Vec<CdrAgg>, sea_orm::DbErr> {
     cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .select_only()
@@ -52,16 +57,26 @@ async fn tenant_narrow(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> 
         )>()
         .all(db)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(dest, billsec, duration, hangup, direction)| CdrAgg {
-            dest,
-            billsec,
-            duration,
-            hangup,
-            direction,
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(dest, billsec, duration, hangup, direction)| CdrAgg {
+                    dest,
+                    billsec,
+                    duration,
+                    hangup,
+                    direction,
+                })
+                .collect()
         })
-        .collect()
+}
+
+fn db_unavailable(detail: String) -> axum::response::Response {
+    crate::metrics::record_http_status(503);
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"detail": detail})),
+    )
+        .into_response()
 }
 
 // ---- handlers ----
@@ -69,10 +84,13 @@ async fn tenant_narrow(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> 
 // No `start_stamp` column in Rust CDR → today == total (documented).
 async fn analytics_summary(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = tenant_narrow(db, domain).await;
+    let rows = match tenant_narrow(db, domain).await {
+        Ok(r) => r,
+        Err(e) => return db_unavailable(format!("cdr summary query failed: {e}")),
+    };
     let total = rows.len() as u64;
     let sum: i64 = rows.iter().filter_map(|r| r.duration).map(i64::from).sum();
     let with_dur = rows.iter().filter(|r| r.duration.is_some()).count() as f64;
@@ -86,13 +104,14 @@ async fn analytics_summary(
         "today_calls": total,
         "avg_duration": avg,
     }))
+    .into_response()
 }
 
 // Python parity: last `days` day buckets `{day, count}`.
 async fn analytics_daily(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let days: usize = q
         .get("days")
         .and_then(|v| v.parse().ok())
@@ -100,7 +119,10 @@ async fn analytics_daily(
         .clamp(1, 90);
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let total = tenant_count(db, domain).await;
+    let total = match tenant_count(db, domain).await {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("cdr daily query failed: {e}")),
+    };
     let today = chrono::Utc::now().date_naive();
     let mut data = Vec::with_capacity(days);
     for i in (0..days).rev() {
@@ -108,15 +130,18 @@ async fn analytics_daily(
         let count = if i == 0 { total } else { 0 };
         data.push(serde_json::json!({"day": day.to_string(), "count": count}));
     }
-    Json(serde_json::json!({"data": data}))
+    Json(serde_json::json!({"data": data})).into_response()
 }
 
 async fn analytics_by_direction(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = tenant_narrow(db, domain).await;
+    let rows = match tenant_narrow(db, domain).await {
+        Ok(r) => r,
+        Err(e) => return db_unavailable(format!("cdr query failed: {e}")),
+    };
     let mut map: HashMap<String, u64> = HashMap::new();
     for r in &rows {
         *map.entry(r.direction.clone().unwrap_or_else(|| "unknown".to_owned()))
@@ -127,15 +152,18 @@ async fn analytics_by_direction(
         .map(|(direction, count)| serde_json::json!({"direction": direction, "count": count}))
         .collect();
     data.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
-    Json(serde_json::json!({"data": data}))
+    Json(serde_json::json!({"data": data})).into_response()
 }
 
 async fn analytics_by_hangup(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = tenant_narrow(db, domain).await;
+    let rows = match tenant_narrow(db, domain).await {
+        Ok(r) => r,
+        Err(e) => return db_unavailable(format!("cdr query failed: {e}")),
+    };
     let mut map: HashMap<String, u64> = HashMap::new();
     for r in &rows {
         *map.entry(r.hangup.clone().unwrap_or_else(|| "unknown".to_owned()))
@@ -143,13 +171,13 @@ async fn analytics_by_hangup(
     }
     let mut data: Vec<serde_json::Value> = map.into_iter().take(10).map(|(hangup_cause, count)| serde_json::json!({"hangup_cause": hangup_cause, "count": count})).collect();
     data.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
-    Json(serde_json::json!({"data": data}))
+    Json(serde_json::json!({"data": data})).into_response()
 }
 
 async fn analytics_top_extensions(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let limit: usize = q
         .get("limit")
         .and_then(|v| v.parse().ok())
@@ -157,7 +185,10 @@ async fn analytics_top_extensions(
         .clamp(1, 20);
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = tenant_narrow(db, domain).await;
+    let rows = match tenant_narrow(db, domain).await {
+        Ok(r) => r,
+        Err(e) => return db_unavailable(format!("cdr query failed: {e}")),
+    };
     let mut counts: HashMap<String, (u64, i64, u64)> = HashMap::new();
     for r in &rows {
         let e = counts.entry(r.dest.clone()).or_insert((0, 0, 0));
@@ -179,16 +210,19 @@ async fn analytics_top_extensions(
         .collect();
     data.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
     data.truncate(limit);
-    Json(serde_json::json!({"data": data}))
+    Json(serde_json::json!({"data": data})).into_response()
 }
 
 // Python parity: 24 hour buckets `{hour, count}` for today (UTC).
 async fn analytics_hourly(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let total = tenant_count(db, domain).await;
+    let total = match tenant_count(db, domain).await {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("cdr hourly query failed: {e}")),
+    };
     let now_hour = chrono::Utc::now().hour();
     let base = chrono::Utc::now().date_naive();
     let data: Vec<serde_json::Value> = (0..24)
@@ -199,47 +233,66 @@ async fn analytics_hourly(
             })
         })
         .collect();
-    Json(serde_json::json!({"data": data}))
+    Json(serde_json::json!({"data": data})).into_response()
 }
 
 use chrono::Timelike;
 
 async fn analytics_system_counts(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let extensions_n = extensions::Entity::find()
+    // No silent zeros (T7): any count failure → 503 `{detail}`.
+    let extensions_n = match extensions::Entity::find()
         .filter(extensions::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let devices_n = devices::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("extensions count failed: {e}")),
+    };
+    let devices_n = match devices::Entity::find()
         .filter(devices::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let gateways_n = gateways::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("devices count failed: {e}")),
+    };
+    let gateways_n = match gateways::Entity::find()
         .filter(gateways::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let sip_n = sip_profiles::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("gateways count failed: {e}")),
+    };
+    let sip_n = match sip_profiles::Entity::find()
         .filter(sip_profiles::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let vm_n = voicemails::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("sip_profiles count failed: {e}")),
+    };
+    let vm_n = match voicemails::Entity::find()
         .filter(voicemails::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let enabled_n = extensions::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("voicemails count failed: {e}")),
+    };
+    let enabled_n = match extensions::Entity::find()
         .filter(extensions::Column::DomainId.eq(domain))
         .filter(extensions::Column::Enabled.eq(true))
         .count(db)
         .await
-        .unwrap_or(0);
+    {
+        Ok(n) => n,
+        Err(e) => return db_unavailable(format!("enabled extensions count failed: {e}")),
+    };
     Json(serde_json::json!({
         "extensions": extensions_n,
         "devices": devices_n,
@@ -249,14 +302,18 @@ async fn analytics_system_counts(
         "enabled_extensions": enabled_n,
         "disabled_extensions": extensions_n.saturating_sub(enabled_n),
     }))
+    .into_response()
 }
 
 async fn analytics_answer_rate(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = tenant_narrow(db, domain).await;
+    let rows = match tenant_narrow(db, domain).await {
+        Ok(r) => r,
+        Err(e) => return db_unavailable(format!("cdr query failed: {e}")),
+    };
     let total = rows.len() as u64;
     let answered = rows.iter().filter(|r| r.billsec.unwrap_or(0) > 0).count() as u64;
     let missed = total.saturating_sub(answered);
@@ -273,6 +330,7 @@ async fn analytics_answer_rate(
         "answer_rate": if total > 0 { answered as f64 / total as f64 * 100.0 } else { 0.0 },
         "avg_billsec": avg_bill,
     }))
+    .into_response()
 }
 
 pub fn analytics_router() -> Router {
@@ -310,4 +368,19 @@ pub fn analytics_router() -> Router {
             axum::routing::get(analytics_answer_rate),
         )
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::db_unavailable;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn db_unavailable_is_503() {
+        let res = db_unavailable("cdr query failed: boom".to_owned());
+        assert_eq!(
+            res.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

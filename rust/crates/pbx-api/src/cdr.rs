@@ -694,19 +694,30 @@ async fn stats_cdr(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl
     let domain = crate::routing_db::domain(&claims);
     // Narrow projection: one small nullable column, never the fat
     // `raw_xml` / full model. `total` is `COUNT(*)` (O(1) memory).
-    let total = cdr::Entity::find()
+    // No silent zeros (T7): DB failure → 503 `{detail}`.
+    let total = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .count(db)
         .await
-        .unwrap_or(0);
-    let causes: Vec<Option<String>> = cdr::Entity::find()
+    {
+        Ok(n) => n,
+        Err(e) => {
+            return unavailable(format!("cdr stats query failed: {e}"));
+        }
+    };
+    let causes: Vec<Option<String>> = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .select_only()
         .column(cdr::Column::HangupCause)
         .into_tuple::<Option<String>>()
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return unavailable(format!("cdr stats query failed: {e}"));
+        }
+    };
     let mut by_hangup: HashMap<String, u64> = HashMap::new();
     for hangup in &causes {
         let k = hangup.clone().unwrap_or_else(|| "unknown".to_owned());
@@ -841,12 +852,17 @@ async fn export_cdr(Extension(claims): Extension<pbx_core::auth::Claims>) -> imp
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let rows = cdr::Entity::find()
+    let rows = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .limit(20_000)
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return unavailable(format!("cdr export query failed: {e}"));
+        }
+    };
     let export: Vec<CdrExportRow> = rows.iter().map(row_to_export).collect();
     let csv = build_cdr_csv(&export);
     (
@@ -880,7 +896,7 @@ async fn extension_summary_ep(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let pairs: Vec<(String, Option<i32>)> = cdr::Entity::find()
+    let pairs: Vec<(String, Option<i32>)> = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .select_only()
         .column(cdr::Column::DestinationNumber)
@@ -888,7 +904,12 @@ async fn extension_summary_ep(
         .into_tuple::<(String, Option<i32>)>()
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return unavailable(format!("cdr extension summary query failed: {e}"));
+        }
+    };
     Json(extension_summary(&pairs)).into_response()
 }
 
@@ -913,7 +934,7 @@ async fn statistics_cdr(Extension(claims): Extension<pbx_core::auth::Claims>) ->
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let pairs: Vec<(Option<i32>, Option<i32>)> = cdr::Entity::find()
+    let pairs: Vec<(Option<i32>, Option<i32>)> = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .select_only()
         .column(cdr::Column::Duration)
@@ -921,16 +942,26 @@ async fn statistics_cdr(Extension(claims): Extension<pbx_core::auth::Claims>) ->
         .into_tuple::<(Option<i32>, Option<i32>)>()
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return unavailable(format!("cdr statistics query failed: {e}"));
+        }
+    };
     let mut summary = cdr_statistics_summary(&pairs);
-    let causes: Vec<Option<String>> = cdr::Entity::find()
+    let causes: Vec<Option<String>> = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .select_only()
         .column(cdr::Column::HangupCause)
         .into_tuple::<Option<String>>()
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return unavailable(format!("cdr statistics query failed: {e}"));
+        }
+    };
     let mut by_hangup: HashMap<String, u64> = HashMap::new();
     for h in &causes {
         *by_hangup
@@ -972,11 +1003,16 @@ async fn archive_cdr(
             let days = payload.days_older_than.unwrap_or(90).max(1);
             chrono::Utc::now() - chrono::Duration::days(days)
         });
-    let rows = cdr::Entity::find()
+    let rows = match cdr::Entity::find()
         .filter(cdr::Column::DomainId.eq(domain))
         .all(db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return unavailable(format!("cdr archive query failed: {e}"));
+        }
+    };
     let mut archived = 0u64;
     for r in rows {
         let old = r.start_stamp.map(|s| s < cutoff).unwrap_or(false);
@@ -1033,6 +1069,156 @@ async fn archive_cdr(
     Json(serde_json::json!({"archived": archived})).into_response()
 }
 
+// ---- ingest lag (T7 monitoring) ----
+//
+// The `cdr` table has no `created_at`: per-row ingest time is approximated
+// as `max(end_stamp, start_stamp, cdr_uuid-v7-time)` — new rows mint
+// `Uuid::now_v7`, so the v7 timestamp is a reliable ingest proxy even when
+// the XML carried no stamps. `imports_15m` counts rows with any timestamp
+// in the last 15 minutes. Tenant-scoped when `domain` is `Some` (handler),
+// global when `None` (`/metrics`).
+
+/// Millis embedded in a UUIDv7 (first 48 bits, big-endian unix-ms).
+/// Returns `None` for non-v7 ids (never panics on old/random UUIDs).
+pub(crate) fn uuid_v7_millis(id: &uuid::Uuid) -> Option<u64> {
+    let b = id.as_bytes();
+    if b[6] >> 4 != 7 {
+        return None;
+    }
+    Some(
+        ((b[0] as u64) << 40)
+            | ((b[1] as u64) << 32)
+            | ((b[2] as u64) << 24)
+            | ((b[3] as u64) << 16)
+            | ((b[4] as u64) << 8)
+            | (b[5] as u64),
+    )
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CdrLag {
+    pub total: u64,
+    pub malformed: u64,
+    pub latest: Option<chrono::DateTime<chrono::Utc>>,
+    pub latest_source: Option<&'static str>,
+    pub imports_15m: u64,
+}
+
+pub(crate) async fn cdr_lag_snapshot<C>(
+    db: &C,
+    domain: Option<uuid::Uuid>,
+) -> Result<CdrLag, sea_orm::DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    let mut sel = cdr::Entity::find()
+        .select_only()
+        .column(cdr::Column::CdrUuid)
+        .column(cdr::Column::StartStamp)
+        .column(cdr::Column::EndStamp)
+        .column(cdr::Column::Malformed);
+    if let Some(d) = domain {
+        sel = sel.filter(cdr::Column::DomainId.eq(d));
+    }
+    let rows = sel
+        .into_tuple::<(
+            uuid::Uuid,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            bool,
+        )>()
+        .all(db)
+        .await?;
+    let now = chrono::Utc::now();
+    let cutoff = now - chrono::Duration::minutes(15);
+    let mut lag = CdrLag {
+        total: rows.len() as u64,
+        ..Default::default()
+    };
+    for (id, start, end, malformed) in &rows {
+        if *malformed {
+            lag.malformed += 1;
+        }
+        let uuid_t =
+            uuid_v7_millis(id).and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64));
+        let mut best: Option<(chrono::DateTime<chrono::Utc>, &'static str)> = None;
+        for (t, src) in [
+            (*end, "end_stamp"),
+            (*start, "start_stamp"),
+            (uuid_t, "cdr_uuid_v7"),
+        ] {
+            if let Some(t) = t {
+                if best.as_ref().is_none_or(|(b, _)| t > *b) {
+                    best = Some((t, src));
+                }
+            }
+        }
+        if let Some((t, src)) = best {
+            if t >= cutoff {
+                lag.imports_15m += 1;
+            }
+            if lag.latest.is_none_or(|l| t > l) {
+                lag.latest = Some(t);
+                lag.latest_source = Some(src);
+            }
+        }
+    }
+    Ok(lag)
+}
+
+pub(crate) fn cdr_lag_body(lag: &CdrLag) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    serde_json::json!({
+        "total": lag.total,
+        "malformed": lag.malformed,
+        "malformed_share": if lag.total > 0 { lag.malformed as f64 / lag.total as f64 } else { 0.0 },
+        "latest_stamp": lag.latest.map(|t| t.to_rfc3339()),
+        "timestamp_source": lag.latest_source,
+        "lag_secs": lag.latest.map(|t| (now - t).num_seconds().max(0)),
+        "imports_15m": lag.imports_15m,
+        "empty": lag.total == 0,
+    })
+}
+
+/// 503 `{detail}` for broken CDR queries (T7: no silent zeros). Records
+/// the 5xx for `/metrics` at the same choke point.
+fn unavailable(detail: String) -> axum::response::Response {
+    crate::metrics::record_http_status(503);
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"detail": detail})),
+    )
+        .into_response()
+}
+
+/// GET /api/v1/cdr/lag — ingest freshness: newest row vs now, malformed
+/// share, rows landed in the last 15m. DB failure → 503 `{detail}`
+/// (never a fake `lag_secs: 0` on a broken query).
+async fn cdr_lag(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "cdr_view",
+            "xml_cdr_view",
+            "xml_cdr_search",
+            "xml_cdr_answered",
+            "xml_cdr_extension_view",
+            "xml_cdr_flow_view",
+            "xml_cdr_json_view",
+            "xml_cdr_log_view",
+            "xml_cdr_transcript_view",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::domain(&claims);
+    match cdr_lag_snapshot(db, Some(domain)).await {
+        Ok(lag) => (StatusCode::OK, Json(cdr_lag_body(&lag))).into_response(),
+        Err(e) => unavailable(format!("cdr lag query failed: {e}")),
+    }
+}
+
 pub fn cdr_router() -> Router {
     // mod_xml_cdr posts with Basic `FS_XML_USER:FS_XML_PASSWORD` (no JWT);
     // keep those import routes on the FS-tolerant guard (python parity:
@@ -1053,6 +1239,8 @@ pub fn cdr_router() -> Router {
         .route("/api/v1/cdr/statistics", axum::routing::get(statistics_cdr))
         .route("/api/v1/cdr/stats", axum::routing::get(stats_cdr))
         .route("/api/v1/cdr/stats/", axum::routing::get(stats_cdr))
+        .route("/api/v1/cdr/lag", axum::routing::get(cdr_lag))
+        .route("/api/v1/cdr/lag/", axum::routing::get(cdr_lag))
         .route("/api/v1/cdr/archive", axum::routing::post(archive_cdr))
         .route("/api/v1/cdr/{cdr_uuid}", axum::routing::get(get_cdr))
         .layer(axum::middleware::from_fn(crate::require_tenant))
@@ -1168,5 +1356,38 @@ mod tests {
         assert_eq!(v["total"], 3);
         assert_eq!(v["answered"], 1);
         assert_eq!(v["missed"], 2);
+    }
+
+    #[test]
+    fn uuid_v7_millis_roundtrips_now_and_rejects_v4() {
+        let id = uuid::Uuid::now_v7();
+        let ms = super::uuid_v7_millis(&id).expect("v7 must decode");
+        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        assert!(now_ms >= ms && now_ms - ms < 60_000, "v7 time near now");
+        assert_eq!(super::uuid_v7_millis(&uuid::Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn cdr_lag_body_empty_has_null_lag() {
+        let v = super::cdr_lag_body(&super::CdrLag::default());
+        assert_eq!(v["total"], 0);
+        assert!(v["lag_secs"].is_null());
+        assert_eq!(v["empty"], true);
+        assert_eq!(v["malformed_share"], 0.0);
+    }
+
+    #[test]
+    fn cdr_lag_body_reports_share_and_secs() {
+        let lag = super::CdrLag {
+            total: 4,
+            malformed: 1,
+            latest: Some(chrono::Utc::now() - chrono::Duration::seconds(90)),
+            latest_source: Some("cdr_uuid_v7"),
+            imports_15m: 2,
+        };
+        let v = super::cdr_lag_body(&lag);
+        assert_eq!(v["malformed_share"], 0.25);
+        assert!(v["lag_secs"].as_i64().unwrap_or(-1) >= 90);
+        assert_eq!(v["timestamp_source"], "cdr_uuid_v7");
     }
 }

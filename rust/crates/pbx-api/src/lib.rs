@@ -29,11 +29,13 @@ mod ivr_menus;
 pub mod logging;
 mod logs;
 mod menus;
+pub mod metrics;
 mod missing_tables;
 mod permissions;
 pub mod plugin_sandbox;
 pub mod plugins;
 pub mod provision;
+mod readiness;
 mod recordings;
 mod remaining;
 mod remaining_a;
@@ -416,6 +418,9 @@ pub fn build_app() -> axum::Router {
         .merge(vars_fs::vars_router())
         .merge(fs_xml::fs_xml_router())
         .merge(fs_status::fs_status_router())
+        .merge(readiness::readiness_router())
+        .merge(metrics::metrics_router())
+        .merge(metrics::auth_failures_router())
         .merge(system::system_router())
         .merge(logs::logs_router())
         .merge(analytics::analytics_router())

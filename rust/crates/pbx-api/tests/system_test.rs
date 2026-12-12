@@ -338,3 +338,302 @@ async fn load_avg_is_triple_array() {
         }
     }
 }
+
+// ---- T7 monitoring honesty ----
+
+async fn get_public(path: &str) -> (StatusCode, serde_json::Value, String) {
+    let app = pbx_api::test_app();
+    let res = app
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let ctype = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 256)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    (status, json, ctype)
+}
+
+// (T7.1) /api/v1/readyz mirrors DB+FS truth: status matches `ready`, and
+// /health liveness semantics are unchanged (always 200).
+#[tokio::test]
+async fn readyz_is_honest_and_health_unchanged() {
+    let (s, b, _) = get_public("/api/v1/readyz").await;
+    let ready = b
+        .get("ready")
+        .and_then(|v| v.as_bool())
+        .expect("ready bool");
+    assert_eq!(
+        s,
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        "status must match ready flag: {b}"
+    );
+    assert_eq!(
+        b.get("db")
+            .and_then(|d| d.get("ok"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "test DB must be ok: {b}"
+    );
+    assert!(
+        b.get("freeswitch")
+            .and_then(|f| f.get("connected"))
+            .is_some(),
+        "fs probe shape: {b}"
+    );
+    // /health untouched: always 200 even with FS down.
+    let (s, b, _) = get_public("/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b.get("status").and_then(|v| v.as_str()), Some("ok"));
+}
+
+// (T7.2) /metrics exposes every T7 gauge/counter as Prometheus text.
+#[tokio::test]
+async fn metrics_exposes_t7_series() {
+    let (s, _, ctype) = get_public("/metrics").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        ctype.contains("text/plain"),
+        "prometheus content type: {ctype}"
+    );
+    // Re-fetch raw text (get_public parses JSON; metrics is text).
+    let app = pbx_api::test_app();
+    let res = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 256)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    for series in [
+        "pbx_fs_connected",
+        "pbx_db_connected",
+        "pbx_registrations",
+        "pbx_channels",
+        "pbx_cdr_lag_secs",
+        "pbx_http_5xx_total",
+        "pbx_login_rejected_total",
+        "process_uptime_secs",
+    ] {
+        assert!(body.contains(series), "missing series {series}:\n{body}");
+    }
+}
+
+// (T7.4) /api/v1/cdr/lag reflects a fresh ingest (lag small, imports_15m>=1).
+#[tokio::test]
+async fn cdr_lag_reports_fresh_ingest() {
+    let token = login_token().await;
+    let (s, b) = post_json(
+        &token,
+        "/api/v1/cdr",
+        serde_json::json!({
+            "caller_id_number": "1001",
+            "destination_number": "1002",
+            "hangup_cause": "NORMAL_CLEARING",
+            "billsec": 5,
+            "duration": 8,
+            "direction": "inbound",
+        }),
+    )
+    .await;
+    assert!(
+        s == StatusCode::CREATED || s == StatusCode::OK,
+        "cdr create: {b}"
+    );
+    let (s, b) = get_json(&token, "/api/v1/cdr/lag").await;
+    assert_eq!(s, StatusCode::OK, "cdr lag: {b}");
+    assert!(
+        b.get("total").and_then(|v| v.as_u64()).unwrap_or(0) >= 1,
+        "total: {b}"
+    );
+    assert!(
+        b.get("lag_secs").and_then(|v| v.as_i64()).is_some(),
+        "lag_secs present: {b}"
+    );
+    assert!(
+        b.get("imports_15m").and_then(|v| v.as_u64()).unwrap_or(0) >= 1,
+        "imports_15m: {b}"
+    );
+    assert!(
+        b.get("malformed_share").and_then(|v| v.as_f64()).is_some(),
+        "malformed_share: {b}"
+    );
+    assert!(
+        b.get("timestamp_source").and_then(|v| v.as_str()).is_some(),
+        "timestamp_source: {b}"
+    );
+}
+
+// (T7.5) /api/v1/auth/failures counts recorded rejections by user+IP.
+#[tokio::test]
+async fn auth_failures_counts_recorded_rejections() {
+    let user = format!("t7sys{}", &uuid::Uuid::now_v7().to_string()[..8]);
+    pbx_api::metrics::record_login_rejection(&user, "9.9.9.9");
+    pbx_api::metrics::record_login_rejection(&user, "9.9.9.9");
+    let token = login_token().await;
+    let (s, b) = get_json(&token, "/api/v1/auth/failures").await;
+    assert_eq!(s, StatusCode::OK, "auth failures: {b}");
+    assert!(
+        b.get("window_5m").and_then(|v| v.as_u64()).unwrap_or(0) >= 2,
+        "window_5m: {b}"
+    );
+    assert!(
+        b.get("by_username_1h")
+            .and_then(|v| v.get(&user))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 2,
+        "by user: {b}"
+    );
+    assert!(
+        b.get("by_ip_1h")
+            .and_then(|v| v.get("9.9.9.9"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 2,
+        "by ip: {b}"
+    );
+    assert!(
+        b.get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("restart"),
+        "restart note: {b}"
+    );
+}
+
+// (T7.6) /api/v1/gateways/status lists gateways with honest reg state.
+#[tokio::test]
+async fn gateways_status_lists_with_unknown_when_fs_down() {
+    let token = login_token().await;
+    let gw = format!("t7gw{}", uuid::Uuid::now_v7().to_string()[..8].to_owned());
+    let (s, b) = post_json(
+        &token,
+        "/api/v1/gateways",
+        serde_json::json!({"gateway": gw}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create gateway: {b}");
+    let (s, b) = get_json(&token, "/api/v1/gateways/status").await;
+    assert_eq!(s, StatusCode::OK, "gateways status: {b}");
+    assert!(
+        b.get("data").and_then(|d| d.as_array()).is_some(),
+        "data array: {b}"
+    );
+    assert!(
+        b.get("connected").and_then(|v| v.as_bool()).is_some(),
+        "connected flag: {b}"
+    );
+    let found = b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g.get("gateway").and_then(|v| v.as_str()) == Some(gw.as_str()));
+    assert!(found, "created gateway present: {b}");
+    for g in b["data"].as_array().unwrap() {
+        assert!(
+            g.get("reg_state").and_then(|v| v.as_str()).is_some(),
+            "reg_state: {g}"
+        );
+    }
+}
+
+// (T7.3) live paths stay backward-compatible and labeled; ?mock=1 is mock-only.
+#[tokio::test]
+async fn live_paths_are_labeled_and_mock_gated() {
+    let token = login_token().await;
+    let (s, b) = get_json(&token, "/api/v1/registrations?mock=1").await;
+    assert_eq!(s, StatusCode::OK, "registrations mock: {b}");
+    assert_eq!(b.get("source").and_then(|v| v.as_str()), Some("mock"));
+    assert!(b.get("by_profile").is_some(), "by_profile: {b}");
+    assert!(
+        b.get("stale").and_then(|v| v.as_bool()).is_some(),
+        "stale flag: {b}"
+    );
+
+    let (s, b) = post_json(
+        &token,
+        "/api/v1/click_to_call",
+        serde_json::json!({"extension": "1001", "number": "1002"}),
+    )
+    .await;
+    assert!(
+        s == StatusCode::CREATED || s == StatusCode::OK,
+        "originate: {b}"
+    );
+    let call_id = b
+        .get("call_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(!call_id.is_empty(), "call_id: {b}");
+    let (s, b) = get_json(&token, "/api/v1/active_calls").await;
+    assert_eq!(s, StatusCode::OK, "active_calls: {b}");
+    assert!(
+        b.get("connected").and_then(|v| v.as_bool()).is_some(),
+        "connected: {b}"
+    );
+    assert!(
+        b.get("source").and_then(|v| v.as_str()).is_some(),
+        "source: {b}"
+    );
+    assert!(
+        b.get("oldest_leg_age_secs").is_some(),
+        "oldest leg age: {b}"
+    );
+    assert!(
+        b.to_string().contains(&call_id),
+        "must contain originated leg: {b}"
+    );
+}
+
+// (T7.8) counts are live, not silent zeros: a created extension shows up.
+#[tokio::test]
+async fn system_counts_reflect_created_rows() {
+    let token = login_token().await;
+    let digits: String = uuid::Uuid::now_v7()
+        .to_string()
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let ext = format!("77{:0<6}", &digits[..digits.len().min(6)]);
+    let (s, b) = post_json(
+        &token,
+        "/api/v1/extensions",
+        serde_json::json!({"extension": ext, "password": "pw123456"}),
+    )
+    .await;
+    assert!(
+        s == StatusCode::CREATED || s == StatusCode::OK || s == StatusCode::CONFLICT,
+        "create ext: {b}"
+    );
+    let (s, b) = get_json(&token, "/api/v1/system/metrics").await;
+    assert_eq!(s, StatusCode::OK, "system metrics: {b}");
+    assert!(
+        b.get("tables")
+            .and_then(|t| t.get("extensions"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1,
+        "live count: {b}"
+    );
+    let (s, b) = get_json(&token, "/api/v1/analytics/system_counts").await;
+    assert_eq!(s, StatusCode::OK, "system_counts: {b}");
+    assert!(
+        b.get("extensions").and_then(|v| v.as_u64()).unwrap_or(0) >= 1,
+        "live count: {b}"
+    );
+}
