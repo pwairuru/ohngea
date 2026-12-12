@@ -371,6 +371,137 @@ async fn dialplan_document_for_domain(claims_domain: &str, fallback_ctx: &str) -
     doc
 }
 
+/// Per-domain fraud caps (T-fraud track).
+///
+/// Policy source: the caller's extension row within the domain (directory
+/// `toll_allow` / `limit_max` / `limit_destination` / `call_timeout`
+/// parity). Every field is optional: a missing/blank/unparseable field
+/// means "no policy" and fails open, so domains without policy rows keep
+/// today's routing byte-identical (the dialplan render path is untouched —
+/// the destination is only known at originate/bridge time, which is where
+/// [`enforce_fraud_caps`] runs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FraudPolicy {
+    /// Allowlist of destination classes (`local`, `domestic`,
+    /// `international`; `:`/`,`/whitespace separated, case-insensitive —
+    /// stored `:`-normalized by `norm_toll_allow`). `None`/blank = no gate.
+    pub toll_allow: Option<String>,
+    /// Concurrent-call ceiling for the domain (extension `limit_max`).
+    /// `None`/blank/unparseable = uncapped (fail open).
+    pub limit_max: Option<String>,
+    /// Over-limit reroute target (extension `limit_destination`): when set,
+    /// capped calls are routed here instead of refused.
+    pub limit_destination: Option<String>,
+    /// Per-leg timeout request (extension `call_timeout`, seconds).
+    pub call_timeout: Option<i32>,
+}
+
+/// Deny outcome of [`enforce_fraud_caps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FraudDeny {
+    /// Destination class outside the `toll_allow` allowlist.
+    Toll { dest_class: &'static str },
+    /// `live_count` reached `limit_max`. `route_to` is the
+    /// `limit_destination` reroute target when one is configured
+    /// (route there instead of refusing); `None` means refuse.
+    Concurrent { route_to: Option<String> },
+}
+
+/// Hard ceiling for originated-leg timeouts (the "domain-max 60s"): an
+/// extension `call_timeout` above this is clamped, never honored.
+pub const FRAUD_MAX_CALL_TIMEOUT_SECS: u32 = 60;
+
+/// Classify a dialed destination into a toll class:
+/// `international` (`+`/`00`/`011` prefix), `local` (short on-net
+/// numbers, feature codes and named destinations), `domestic`
+/// (everything else — national long-distance).
+pub fn classify_destination(dest: &str) -> &'static str {
+    let mut d = dest.trim();
+    for prefix in ["sip:", "user/"] {
+        if let Some(rest) = d.strip_prefix(prefix) {
+            d = rest;
+        }
+    }
+    let d = d.split('@').next().unwrap_or("").trim();
+    if d.starts_with('+') {
+        return "international";
+    }
+    let digits: String = d.chars().filter(|c| c.is_ascii_digit()).collect();
+    if (d.starts_with("00") || d.starts_with("011")) && digits.len() > 4 {
+        return "international";
+    }
+    if !d.is_empty() && digits.len() == d.len() && digits.len() <= 7 {
+        return "local";
+    }
+    if d.is_empty() || digits.len() != d.len() {
+        // Feature codes (`*98`), named destinations, SIP URIs: on-net.
+        return "local";
+    }
+    "domestic"
+}
+
+/// `true` when the `toll_allow` allowlist admits `class` (tokens split on
+/// `:`/`,`/`;`/whitespace, case-insensitive — PHP stores `:`-normalized,
+/// the API accepts `,` too).
+pub fn toll_permits(toll_allow: &str, class: &str) -> bool {
+    toll_allow
+        .split(|c| c == ':' || c == ',' || c == ';' || char::is_whitespace(c))
+        .any(|token| token.eq_ignore_ascii_case(class))
+}
+
+/// Parse an extension `limit_max` into a usable ceiling: positive integers
+/// only (`None`/blank/garbage/`0` = no cap → fail open).
+pub fn parse_limit_max(limit_max: &str) -> Option<u32> {
+    limit_max.trim().parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+/// Effective originated-leg timeout: the extension `call_timeout` clamped
+/// to the domain-max 60s. `None` = no policy → leave the originate command
+/// byte-identical (no timeout vars threaded).
+pub fn effective_call_timeout(policy: &FraudPolicy) -> Option<u32> {
+    policy
+        .call_timeout
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(FRAUD_MAX_CALL_TIMEOUT_SECS))
+}
+
+/// Gate an outbound originate/bridge: toll allowlist first (deterministic
+/// policy violation), then the concurrent-call cap. Fail-open by design —
+/// a deny happens ONLY on an explicit policy violation (toll class absent
+/// from a set `toll_allow`; `live_count` at/above a parsed `limit_max`).
+/// Everything else (no policy, blank/garbage fields) returns `Ok(())`
+/// with routing untouched.
+pub fn enforce_fraud_caps(
+    policy: &FraudPolicy,
+    destination: &str,
+    live_count: usize,
+) -> Result<(), FraudDeny> {
+    if let Some(allow) = policy
+        .toll_allow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let class = classify_destination(destination);
+        if !toll_permits(allow, class) {
+            return Err(FraudDeny::Toll { dest_class: class });
+        }
+    }
+    if let Some(max) = policy.limit_max.as_deref().and_then(parse_limit_max) {
+        if live_count >= max as usize {
+            let route_to = policy
+                .limit_destination
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Err(FraudDeny::Concurrent { route_to });
+        }
+    }
+    Ok(())
+}
+
 async fn dialplan_document(domain_id: &uuid::Uuid, fallback_ctx: &str) -> String {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
@@ -2302,5 +2433,128 @@ mod a3_tenant_scope_tests {
 
         delete_acl(db, list_id, &node_ids).await;
         invalidate_cache();
+    }
+}
+
+/// T-fraud pure-function tests: destination classification, toll-allowlist
+/// math, concurrent-cap math, timeout clamp. No DB, no FS.
+#[cfg(test)]
+mod fraud_caps_tests {
+    use super::*;
+
+    fn policy(
+        toll_allow: Option<&str>,
+        limit_max: Option<&str>,
+        limit_destination: Option<&str>,
+        call_timeout: Option<i32>,
+    ) -> FraudPolicy {
+        FraudPolicy {
+            toll_allow: toll_allow.map(str::to_owned),
+            limit_max: limit_max.map(str::to_owned),
+            limit_destination: limit_destination.map(str::to_owned),
+            call_timeout,
+        }
+    }
+
+    #[test]
+    fn classify_covers_all_classes() {
+        assert_eq!(classify_destination("1001"), "local");
+        assert_eq!(classify_destination("1234567"), "local");
+        assert_eq!(classify_destination("*98"), "local");
+        assert_eq!(classify_destination("voicemail"), "local");
+        assert_eq!(classify_destination("1001@example.com"), "local");
+        assert_eq!(classify_destination("14155551212"), "domestic");
+        assert_eq!(classify_destination("15551234567"), "domestic");
+        assert_eq!(classify_destination("+442071234567"), "international");
+        assert_eq!(classify_destination("00442071234567"), "international");
+        assert_eq!(classify_destination("011442071234567"), "international");
+        assert_eq!(
+            classify_destination("sip:+442071234567@example.com"),
+            "international"
+        );
+    }
+
+    #[test]
+    fn no_policy_is_fail_open() {
+        let open = policy(None, None, None, None);
+        assert_eq!(enforce_fraud_caps(&open, "1001", 0), Ok(()));
+        assert_eq!(enforce_fraud_caps(&open, "14155551212", 999), Ok(()));
+        assert_eq!(enforce_fraud_caps(&open, "+442071234567", 999), Ok(()));
+        // Blank/garbage fields are "no policy" too.
+        let junk = policy(Some("  "), Some("abc"), Some(""), Some(0));
+        assert_eq!(enforce_fraud_caps(&junk, "+442071234567", 999), Ok(()));
+        assert_eq!(effective_call_timeout(&junk), None);
+    }
+
+    #[test]
+    fn toll_allowlist_gates_by_class_only_when_set() {
+        let local_only = policy(Some("local"), None, None, None);
+        assert_eq!(enforce_fraud_caps(&local_only, "1001", 0), Ok(()));
+        assert_eq!(
+            enforce_fraud_caps(&local_only, "14155551212", 0),
+            Err(FraudDeny::Toll {
+                dest_class: "domestic"
+            })
+        );
+        assert_eq!(
+            enforce_fraud_caps(&local_only, "+442071234567", 0),
+            Err(FraudDeny::Toll {
+                dest_class: "international"
+            })
+        );
+        // Multi-token, mixed separators, case-insensitive.
+        let wide = policy(Some("Local:DOMESTIC, international"), None, None, None);
+        assert_eq!(enforce_fraud_caps(&wide, "1001", 0), Ok(()));
+        assert_eq!(enforce_fraud_caps(&wide, "14155551212", 0), Ok(()));
+        assert_eq!(enforce_fraud_caps(&wide, "+442071234567", 0), Ok(()));
+    }
+
+    #[test]
+    fn concurrent_cap_counts_against_explicit_max() {
+        let capped = policy(None, Some("5"), None, None);
+        assert_eq!(enforce_fraud_caps(&capped, "1001", 4), Ok(()));
+        assert_eq!(
+            enforce_fraud_caps(&capped, "1001", 5),
+            Err(FraudDeny::Concurrent { route_to: None })
+        );
+        assert_eq!(
+            enforce_fraud_caps(&capped, "1001", 99),
+            Err(FraudDeny::Concurrent { route_to: None })
+        );
+        // Over-limit with a destination routes instead of failing open.
+        let reroute = policy(None, Some("2"), Some("1099"), None);
+        assert_eq!(enforce_fraud_caps(&reroute, "1001", 1), Ok(()));
+        assert_eq!(
+            enforce_fraud_caps(&reroute, "1001", 2),
+            Err(FraudDeny::Concurrent {
+                route_to: Some("1099".to_owned())
+            })
+        );
+        // Blank reroute target = refuse.
+        let blank_dest = policy(None, Some("1"), Some("  "), None);
+        assert_eq!(
+            enforce_fraud_caps(&blank_dest, "1001", 1),
+            Err(FraudDeny::Concurrent { route_to: None })
+        );
+    }
+
+    #[test]
+    fn timeout_clamps_to_domain_max() {
+        assert_eq!(
+            effective_call_timeout(&policy(None, None, None, None)),
+            None
+        );
+        assert_eq!(
+            effective_call_timeout(&policy(None, None, None, Some(30))),
+            Some(30)
+        );
+        assert_eq!(
+            effective_call_timeout(&policy(None, None, None, Some(120))),
+            Some(FRAUD_MAX_CALL_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            effective_call_timeout(&policy(None, None, None, Some(-5))),
+            None
+        );
     }
 }
