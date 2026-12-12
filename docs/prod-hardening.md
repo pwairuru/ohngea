@@ -30,9 +30,17 @@ middleware on the auth router keys per endpoint and counts fixed windows:
 | endpoint | key | limit |
 | -------- | --- | ----- |
 | login | per (ip, username) + per-ip spray backstop | 10/min + 60/min |
-| mfa verify | per (ip, mfa_token) | **5/min** |
-| password-reset request | per (ip, email) | 5/5min |
+| mfa verify | per (ip, mfa_token signature tail) | **5/min** |
+| mfa confirm | per (ip, user) | **5/min** |
+| password-reset request | per (ip, email) + per-ip aggregate | 5/5min + 20/5min |
 | password-reset confirm | per ip | 10/5min |
+
+Only failed logins consume the login budget and one success clears the
+per-(ip,user) counter (middleware probes, the handler records) — successful
+logins never trip it. The verify key uses the token's trailing signature
+chars: the JWT head is constant, so head-keying would merge every challenge
+from one IP into one bucket. The confirm bucket bounds guesses against the
+10-minute pending secret per session.
 
 Trips answer `429 {"detail": "rate limited, retry later"}` and `warn!` with
 the `login rejected: throttled` prefix so fail2ban counts them. Client IP is
@@ -53,7 +61,9 @@ token is rejected) verifies a code against it, **password login keeps working
 with no MFA challenge**. Confirm persists `user_totp_secret`, consumes the
 pending entry (a second confirm → `422 no pending enrolment`), and audit-logs
 (`mfa enroll pending issued` / `mfa enrolled` / `mfa verify ok` infos;
-`mfa verify rejected` / `mfa confirm rejected` warns).
+`mfa verify rejected` / `mfa confirm rejected` warns). Guesses are throttled
+5/min per (ip,user) (`429` + `mfa confirm rejected: throttled` warn) so the
+10-minute pending window cannot be brute-forced session by session.
 
 Caveat: pending state is process-local. Behind multiple API replicas, pin
 enrol+confirm to one replica (sticky sessions) or promote to a shared store
@@ -62,10 +72,11 @@ enrol+confirm to one replica (sticky sessions) or promote to a shared store
 ## 4. fail2ban (`docker/fail2ban/`)
 
 - `filter.d/ohngea-api.conf` — app-log `login rejected*` / `mfa verify
-  rejected` / `refresh rejected` / `reset confirm rejected` (all anchored on
+  rejected` / `mfa confirm rejected` / `refresh rejected` / `reset confirm rejected` (all anchored on
   `client=<HOST>`), access-line `status=401/403` (fire once the lib.rs
   follow-up below lands), plus nginx combined-log 401/403 on auth paths
-  (TCP-peer IP — authoritative behind the edge).
+  (TCP-peer IP — authoritative behind the edge). The `client=direct`
+  `ignoreregex` matches both pretty and JSON renderings.
 - `filter.d/freeswitch-auth.conf` — `sofia_reg_parse_auth failed`,
   `Rejected by acl`, event-socket auth failures.
 - `jail.d/ohngea.conf` — `[ohngea-api]` 10/300s→1h, `[ohngea-api-hard]`

@@ -289,7 +289,9 @@ fn unauthorized() -> (StatusCode, &'static str) {
 const LOGIN_PER_ACCOUNT_LIMIT: u32 = 10; // per (ip, username) per minute
 const LOGIN_PER_IP_LIMIT: u32 = 60; // per ip per minute (spray backstop)
 const MFA_VERIFY_LIMIT: u32 = 5; // per (ip, mfa_token) per minute
+const MFA_CONFIRM_LIMIT: u32 = 5; // per (ip, user) per minute
 const RESET_REQUEST_LIMIT: u32 = 5; // per (ip, email) per 5 minutes
+const RESET_REQUEST_IP_LIMIT: u32 = 20; // per ip per 5 minutes (rotation backstop)
 const RESET_CONFIRM_LIMIT: u32 = 10; // per ip per 5 minutes
 const WINDOW_MIN_SECS: u64 = 60;
 const WINDOW_5MIN_SECS: u64 = 300;
@@ -367,6 +369,23 @@ fn login_account_key(ip: &str, username_raw: &str) -> String {
 /// Coarser per-IP spray backstop for login.
 fn login_ip_key(ip: &str) -> String {
     format!("login-ip:{ip}")
+}
+
+/// Per-challenge mfa_verify bucket key. Keys on the TRAILING 32 chars of
+/// the token (the signature tail): the leading chars are the constant JWT
+/// header/prefix, so taking the head would collapse every challenge from
+/// one IP into a single bucket and defeat per-token isolation.
+fn mfa_verify_key(ip: &str, token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    let start = chars.len().saturating_sub(32);
+    let tk: String = chars[start..].iter().collect();
+    format!("mfa_verify:{ip}:{tk}")
+}
+
+/// Per-(ip,user) mfa_confirm bucket: pending enrolments live 10 minutes,
+/// so guesses against one session must be throttled in-app.
+fn mfa_confirm_key(ip: &str, user_id: &str) -> String {
+    format!("mfa_confirm:{ip}:{user_id}")
 }
 
 /// Record ONE failed login against both login buckets. Returns `true`
@@ -485,14 +504,9 @@ async fn auth_throttle(
             && throttle_allowed(&login_ip_key(&ip), LOGIN_PER_IP_LIMIT)
     } else if is_verify {
         let tok = v.get("mfa_token").and_then(|t| t.as_str()).unwrap_or("");
-        // First 32 chars isolate the challenge without stuffing the map
-        // with full JWTs.
-        let tk: String = tok.chars().take(32).collect();
-        throttle_check(
-            &format!("mfa_verify:{ip}:{tk}"),
-            MFA_VERIFY_LIMIT,
-            WINDOW_MIN_SECS,
-        )
+        // Signature-tail key (see `mfa_verify_key`): the JWT head is
+        // constant, so head-keying would merge all of one IP's challenges.
+        throttle_check(&mfa_verify_key(&ip, tok), MFA_VERIFY_LIMIT, WINDOW_MIN_SECS)
     } else if is_reset_req {
         let email = v
             .get("email")
@@ -500,9 +514,15 @@ async fn auth_throttle(
             .unwrap_or("")
             .trim()
             .to_lowercase();
+        // Per-(ip,email) alone is rotated away by varying the email; the
+        // per-IP aggregate backstop catches that.
         throttle_check(
             &format!("reset_req:{ip}:{email}"),
             RESET_REQUEST_LIMIT,
+            WINDOW_5MIN_SECS,
+        ) && throttle_check(
+            &format!("reset_req_ip:{ip}"),
+            RESET_REQUEST_IP_LIMIT,
             WINDOW_5MIN_SECS,
         )
     } else {
@@ -1144,6 +1164,22 @@ async fn mfa_confirm_handler(
     if pbx_core::auth::is_mfa_pending(&claims) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // Throttle guesses per (ip,user): the pending secret lives 10 minutes
+    // and every code submission is cheap, so an unthrottled session could
+    // be brute-forced. Trips warn with the `mfa confirm rejected` prefix so
+    // fail2ban counts them (see `ohngea-api.conf`).
+    if !throttle_check(
+        &mfa_confirm_key(&client, &claims.sub),
+        MFA_CONFIRM_LIMIT,
+        WINDOW_MIN_SECS,
+    ) {
+        tracing::warn!(user_id = %claims.sub, client = %client, "mfa confirm rejected: throttled");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"detail": "rate limited, retry later"})),
+        )
+            .into_response();
+    }
     let Json(body) = match payload {
         Ok(b) => b,
         Err(_) => {
@@ -1510,7 +1546,7 @@ pub fn auth_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::{throttle_check, throttle_client};
+    use super::{mfa_confirm_key, mfa_verify_key, throttle_check, throttle_client};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -1888,6 +1924,124 @@ mod tests {
         h2.insert("x-real-ip", "198.51.100.9".parse().unwrap());
         assert_eq!(throttle_client(&h2), "198.51.100.9");
         assert_eq!(throttle_client(&HeaderMap::new()), "direct");
+    }
+
+    #[test]
+    fn mfa_verify_key_isolates_tokens() {
+        // Every HS256 JWT opens with the same constant header segment, so a
+        // head-prefix key would collapse all of one IP's challenges into a
+        // single bucket. Tail keys must isolate per token.
+        let head = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0";
+        let a = format!("{head}.{}", "a".repeat(43));
+        let b = format!("{head}.{}", "b".repeat(43));
+        assert_ne!(
+            mfa_verify_key("direct", &a),
+            mfa_verify_key("direct", &b),
+            "distinct challenges must not share a bucket"
+        );
+        assert_eq!(
+            mfa_verify_key("direct", &a),
+            mfa_verify_key("direct", &a),
+            "same challenge must hit the same bucket"
+        );
+        // Degenerate inputs still key without panicking.
+        assert_eq!(mfa_verify_key("direct", ""), mfa_verify_key("direct", ""));
+    }
+
+    #[test]
+    fn mfa_confirm_key_isolates_users() {
+        assert_ne!(
+            mfa_confirm_key("direct", "user-a"),
+            mfa_confirm_key("direct", "user-b")
+        );
+        assert_eq!(
+            mfa_confirm_key("direct", "user-a"),
+            mfa_confirm_key("direct", "user-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn mfa_confirm_throttle_trips() {
+        // 5 wrong-code confirms stay 422 (the pending entry survives bad
+        // guesses); the 6th trips the per-(ip,user) 5/min bucket → 429.
+        // Unique username isolates this from parallel tests.
+        let admin = admin_token().await;
+        let username = uniq("mconf");
+        let uid = create_user(&admin, &username, "Secret123!", None).await;
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/mfa/enroll",
+            Some(&admin),
+            serde_json::json!({"user_id": uid}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "enroll: {v}");
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "Secret123!"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "login: {v}");
+        let user_token = v["access_token"].as_str().unwrap().to_owned();
+        for i in 0..5 {
+            let (s, v) = req(
+                "POST",
+                "/api/v1/auth/mfa/confirm",
+                Some(&user_token),
+                serde_json::json!({"code": "000000"}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "guess {i}: {v}");
+        }
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/mfa/confirm",
+            Some(&user_token),
+            serde_json::json!({"code": "000000"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "6th guess trips: {v}");
+    }
+
+    #[tokio::test]
+    async fn reset_request_per_ip_backstop_trips() {
+        // Rotating the email defeats the per-(ip,email) 5/5min bucket, so
+        // the per-IP 20/5min aggregate must trip instead: 20 distinct
+        // emails → 200, the 21st → 429. A unique X-Forwarded-For IP keeps
+        // this off the shared `direct` key other tests use.
+        let ip = uniq("rstip");
+        for i in 0..20 {
+            let res = crate::test_app()
+                .oneshot(
+                    Request::post("/api/v1/auth/password-reset/request")
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", &ip)
+                        .body(Body::from(
+                            serde_json::json!({"email": format!("nobody{i}-{ip}@example.com")})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "request {i}");
+        }
+        let res = crate::test_app()
+            .oneshot(
+                Request::post("/api/v1/auth/password-reset/request")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(
+                        serde_json::json!({"email": format!("nobody-final-{ip}@example.com")})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
