@@ -6,6 +6,8 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 // ---- schemas (parity with app/auth/schemas.py) ----
 #[derive(Debug, Deserialize)]
@@ -161,6 +163,7 @@ where
 async fn rotate_refresh(
     claims: &pbx_core::auth::Claims,
     jti: uuid::Uuid,
+    client: &str,
 ) -> Result<(HeaderMap, Json<TokenResponse>), StatusCode> {
     use pbx_db::entities::refresh_tokens;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -190,7 +193,7 @@ async fn rotate_refresh(
             revoke_family(&txn, r.family_id).await;
             let _ = txn.commit().await;
         }
-        tracing::warn!(username = %claims.username, "refresh rejected: token reuse or expiry");
+        tracing::warn!(username = %claims.username, client = %client, "refresh rejected: token reuse or expiry");
         return Err(StatusCode::UNAUTHORIZED);
     }
     let r = row.unwrap_or_else(|| unreachable!("checked above"));
@@ -257,6 +260,227 @@ struct UserRead {
 
 fn unauthorized() -> (StatusCode, &'static str) {
     (StatusCode::UNAUTHORIZED, "Invalid credentials")
+}
+
+// ---- auth throttle (track A4: in-house fixed-window, std-only) ----
+//
+// No new crates: a process-local `HashMap<key, (count, window_expiry)>`
+// behind a `Mutex`. Each anonymous auth endpoint gets its own key space,
+// limit, and window (see `auth_throttle`). Outer edge layers (nginx
+// `limit_req`, fail2ban in `docker/fail2ban`) sit in front of the API;
+// this is the last-resort backstop for traffic that reaches axum directly.
+//
+// Keying is per-account/per-token (not only per-IP) so the shared-process
+// test suites — which carry no forwarding headers and therefore share the
+// `direct` IP key — stay deterministic: suites use unique usernames,
+// tokens, and emails, so legitimate test traffic never trips these
+// limits. Per-IP spraying above these rates is caught by nginx (5r/m on
+// login) + fail2ban in front of the API.
+const LOGIN_PER_ACCOUNT_LIMIT: u32 = 10; // per (ip, username) per minute
+const LOGIN_PER_IP_LIMIT: u32 = 60; // per ip per minute (spray backstop)
+const MFA_VERIFY_LIMIT: u32 = 5; // per (ip, mfa_token) per minute
+const RESET_REQUEST_LIMIT: u32 = 5; // per (ip, email) per 5 minutes
+const RESET_CONFIRM_LIMIT: u32 = 10; // per ip per 5 minutes
+const WINDOW_MIN_SECS: u64 = 60;
+const WINDOW_5MIN_SECS: u64 = 300;
+
+/// One fixed-window bucket map for all auth endpoints.
+static AUTH_WINDOWS: OnceLock<Mutex<HashMap<String, (u32, std::time::Instant)>>> = OnceLock::new();
+
+fn auth_windows() -> &'static Mutex<HashMap<String, (u32, std::time::Instant)>> {
+    AUTH_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Fixed-window check: allow up to `limit` hits per `window_secs` for
+/// `key`. Returns `true` when the hit is allowed (and records it).
+fn throttle_check(key: &str, limit: u32, window_secs: u64) -> bool {
+    let now = std::time::Instant::now();
+    let window = std::time::Duration::from_secs(window_secs.max(1));
+    let mut map = auth_windows().lock().unwrap_or_else(|e| e.into_inner());
+    // Opportunistic prune so scanner sweeps can't grow the map unbounded.
+    if map.len() > 4096 {
+        map.retain(|_, (_, exp)| *exp > now);
+    }
+    match map.get_mut(key) {
+        Some((count, exp)) if now < *exp => {
+            if *count < limit {
+                *count += 1;
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            map.insert(key.to_owned(), (1, now + window));
+            true
+        }
+    }
+}
+
+/// Best-effort client key: first `X-Forwarded-For` hop, else `X-Real-IP`,
+/// else `direct` (tests + direct-to-API traffic carry no forwarding headers).
+fn throttle_client(headers: &HeaderMap) -> String {
+    if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = fwd
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.to_owned();
+        }
+    }
+    if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let t = real.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    "direct".to_owned()
+}
+
+fn throttled(endpoint: &str, client: &str) -> (StatusCode, Json<serde_json::Value>) {
+    // Message keeps the `login rejected` prefix so the fail2ban
+    // `ohngea-api` filter counts throttle trips as auth attacks.
+    tracing::warn!(endpoint, client = %client, "login rejected: throttled");
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({"detail": "rate limited, retry later"})),
+    )
+}
+
+/// Route-layer throttle for the four anonymous auth endpoints (wired in
+/// `auth_router`). Reads the JSON body to build per-account/per-token keys,
+/// then rebuilds the request (the body is consumed by the read).
+async fn auth_throttle(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let is_login = path.ends_with("/auth/login");
+    let is_verify = path.ends_with("/auth/mfa/verify");
+    let is_reset_req = path.ends_with("/password-reset/request");
+    let is_reset_confirm = path.ends_with("/password-reset/confirm");
+    if !(is_login || is_verify || is_reset_req || is_reset_confirm) {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let ip = throttle_client(&parts.headers);
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return throttled("body", &ip).into_response(),
+    };
+    // Unparseable bodies still count against the coarser key (attackers
+    // sending garbage must not bypass the window).
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let endpoint = if is_login {
+        "login"
+    } else if is_verify {
+        "mfa_verify"
+    } else if is_reset_req {
+        "reset_request"
+    } else {
+        "reset_confirm"
+    };
+    let allowed = if is_login {
+        let user = v
+            .get("username")
+            .and_then(|u| u.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        throttle_check(
+            &format!("login:{ip}:{user}"),
+            LOGIN_PER_ACCOUNT_LIMIT,
+            WINDOW_MIN_SECS,
+        ) && throttle_check(
+            &format!("login-ip:{ip}"),
+            LOGIN_PER_IP_LIMIT,
+            WINDOW_MIN_SECS,
+        )
+    } else if is_verify {
+        let tok = v.get("mfa_token").and_then(|t| t.as_str()).unwrap_or("");
+        // First 32 chars isolate the challenge without stuffing the map
+        // with full JWTs.
+        let tk: String = tok.chars().take(32).collect();
+        throttle_check(
+            &format!("mfa_verify:{ip}:{tk}"),
+            MFA_VERIFY_LIMIT,
+            WINDOW_MIN_SECS,
+        )
+    } else if is_reset_req {
+        let email = v
+            .get("email")
+            .and_then(|e| e.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        throttle_check(
+            &format!("reset_req:{ip}:{email}"),
+            RESET_REQUEST_LIMIT,
+            WINDOW_5MIN_SECS,
+        )
+    } else {
+        throttle_check(
+            &format!("reset_confirm:{ip}"),
+            RESET_CONFIRM_LIMIT,
+            WINDOW_5MIN_SECS,
+        )
+    };
+    if !allowed {
+        return throttled(endpoint, &ip).into_response();
+    }
+    let req = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
+    next.run(req).await
+}
+
+// ---- TOTP pending enrolment (track A4) ----
+//
+// `mfa_enroll` no longer activates the secret on write: it stages a pending
+// secret in this process-local map (10-minute TTL) and returns it with the
+// `otpauth://` URL. `mfa_confirm` verifies a code against the pending secret
+// and only then persists `user_totp_secret`. Until confirmed, password login
+// keeps working WITHOUT an MFA challenge (the account is not yet
+// second-factor-gated).
+//
+// Single-instance caveat: pending state is process-local. Behind multiple
+// API replicas, pin enrol+confirm to one replica (sticky sessions) or
+// promote this to a shared store (follow-up; needs a migration, deliberately
+// out of A4 scope — no live-tested conf or schema is touched here).
+static MFA_PENDING: OnceLock<Mutex<HashMap<String, (String, std::time::Instant)>>> =
+    OnceLock::new();
+
+/// Pending enrolments: user_uuid -> (secret, expires_at).
+fn mfa_pending() -> &'static Mutex<HashMap<String, (String, std::time::Instant)>> {
+    MFA_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stage a pending secret with a 10-minute TTL.
+fn stage_pending_enrol(user_id: &uuid::Uuid, secret: String) {
+    let exp = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut map = mfa_pending().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 1024 {
+        let now = std::time::Instant::now();
+        map.retain(|_, (_, e)| *e > now);
+    }
+    map.insert(user_id.to_string(), (secret, exp));
+}
+
+/// Fetch the live pending secret (pruning expired entries). Wrong codes keep
+/// the entry until expiry so the user can retry; the 10-minute TTL plus the
+/// already-authenticated-session requirement bounds guessing. Consumed only
+/// via `clear_pending_enrol` after a successful confirm.
+fn take_pending_enrol(user_id: &str) -> Option<String> {
+    let mut map = mfa_pending().lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, e)| *e > now);
+    map.get(user_id).map(|(s, _)| s.clone())
+}
+
+fn clear_pending_enrol(user_id: &str) {
+    if let Ok(mut map) = mfa_pending().lock() {
+        map.remove(user_id);
+    }
 }
 
 fn set_auth_cookie(headers: &mut HeaderMap, token: &str) {
@@ -413,14 +637,17 @@ fn full_token_for(user: &pbx_db::entities::users::Model, perms: &[String]) -> St
 
 #[tracing::instrument(skip(payload))]
 async fn login_handler(
+    headers: HeaderMap,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    let client = throttle_client(&headers);
     let Json(req) = payload.map_err(|_| unauthorized())?;
     // domain / domain_name accepted but optional (parity with Python schema).
     let domain = req.domain.or(req.domain_name);
     if req.username.trim().is_empty() || req.password.trim().is_empty() {
         tracing::warn!(
             username = req.username.trim(),
+            client = %client,
             "login rejected: empty credentials"
         );
         return Err(unauthorized());
@@ -450,7 +677,7 @@ async fn login_handler(
         Some(ref d) => match resolve_domain_id(db, d).await {
             Some(id) => Some(id),
             None => {
-                tracing::warn!(username = %bare, "login rejected: unknown domain");
+                tracing::warn!(username = %bare, client = %client, "login rejected: unknown domain");
                 return Err(unauthorized());
             }
         },
@@ -474,7 +701,7 @@ async fn login_handler(
     // Real-user path (enforces enabled + domain scope + TOTP second factor).
     if let Some(u) = found {
         if !u.enabled || !pbx_core::auth::verify_password(&req.password, &u.password_hash) {
-            tracing::warn!(username = %bare, "login rejected: bad credentials");
+            tracing::warn!(username = %bare, client = %client, "login rejected: bad credentials");
             return Err(unauthorized());
         }
         let perms = user_permissions(db, u.user_uuid).await;
@@ -485,7 +712,7 @@ async fn login_handler(
                 if pbx_core::mfa::verify_current(secret, code) {
                     return Ok((StatusCode::OK, login_pair_for(&u, &perms).await).into_response());
                 }
-                tracing::warn!(username = %bare, "login rejected: bad totp code");
+                tracing::warn!(username = %bare, client = %client, "login rejected: bad totp code");
                 return Err(unauthorized());
             }
             let mfa_token = pbx_core::auth::encode_mfa_token(
@@ -508,7 +735,7 @@ async fn login_handler(
     // Scoped miss for a username that lives in another tenant → 401 (no
     // stub leak across tenants). Unscoped misses fall through to stub.
     if scope.is_some() && user_exists_global(db, &bare).await {
-        tracing::warn!(username = %bare, "login rejected: cross-tenant miss");
+        tracing::warn!(username = %bare, client = %client, "login rejected: cross-tenant miss");
         return Err(unauthorized());
     }
     // Stub fallback (debug only): historical empty-DB login. Mints a
@@ -537,7 +764,7 @@ async fn login_handler(
     #[cfg(not(debug_assertions))]
     {
         let _ = domain;
-        tracing::warn!(username = %username_raw, "login rejected");
+        tracing::warn!(username = %username_raw, client = %client, "login rejected");
         return Err(unauthorized());
     }
 }
@@ -623,6 +850,7 @@ async fn me_handler(headers: HeaderMap) -> Result<Json<UserRead>, StatusCode> {
 
 #[tracing::instrument(skip(headers))]
 async fn refresh_handler(headers: HeaderMap) -> Result<impl IntoResponse, StatusCode> {
+    let client = throttle_client(&headers);
     let token = bearer_or_cookie_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let claims = pbx_core::auth::decode_test_token(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
     if pbx_core::auth::is_mfa_pending(&claims) {
@@ -634,7 +862,7 @@ async fn refresh_handler(headers: HeaderMap) -> Result<impl IntoResponse, Status
         let uid = jti
             .parse::<uuid::Uuid>()
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
-        return rotate_refresh(&claims, uid).await;
+        return rotate_refresh(&claims, uid, &client).await;
     }
     // Fresh permissions from the DB (never trust stale claim perms), same
     // fail-closed rule as `me_handler`.
@@ -710,7 +938,8 @@ async fn mfa_enroll_handler(
     headers: HeaderMap,
     payload: Result<Json<EnrollRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let client = throttle_client(&headers);
     let token = match bearer_or_cookie_token(&headers) {
         Some(t) => t,
         None => return StatusCode::UNAUTHORIZED.into_response(),
@@ -725,7 +954,7 @@ async fn mfa_enroll_handler(
     let Json(body) = match payload {
         Ok(b) => b,
         Err(_) => {
-            tracing::warn!("mfa enroll operation rejected: invalid request");
+            tracing::warn!(client = %client, "mfa enroll operation rejected: invalid request");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({"detail": "invalid request"})),
@@ -739,7 +968,7 @@ async fn mfa_enroll_handler(
         None => match claims.sub.parse::<uuid::Uuid>() {
             Ok(id) => id,
             Err(_) => {
-                tracing::warn!("mfa enroll operation rejected: user_id required for this token");
+                tracing::warn!(client = %client, "mfa enroll operation rejected: user_id required for this token");
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(serde_json::json!({"detail": "user_id required for this token"})),
@@ -762,7 +991,7 @@ async fn mfa_enroll_handler(
         .await
         .unwrap_or(None);
     let Some(u) = user else {
-        tracing::warn!(target_id = %target_id, "mfa enroll rejected: user not found");
+        tracing::warn!(target_id = %target_id, client = %client, "mfa enroll rejected: user not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -776,23 +1005,115 @@ async fn mfa_enroll_handler(
         .unwrap_or(None)
         .map(|d| d.domain_name)
         .unwrap_or_else(|| claims.domain_id.clone());
-    let mut am: pbx_db::entities::users::ActiveModel = u.into();
-    am.user_totp_secret = Set(Some(secret.clone()));
-    am.updated_at = Set(crate::routing_db::now());
-    if am.update(db).await.is_err() {
-        tracing::error!(target_id = %target_id, "mfa enroll failed: db update");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"detail": "enrol failed"})),
-        )
-            .into_response();
-    }
+    // Pending-secret activation: the secret is staged, NOT written to the
+    // user row. It becomes active only after `mfa_confirm` verifies a code
+    // against it (10-minute TTL). A re-enrol simply replaces the pending
+    // entry; any already-active secret keeps gating login until confirm.
+    stage_pending_enrol(&u.user_uuid, secret.clone());
+    tracing::info!(target_id = %target_id, client = %client, "mfa enroll pending issued");
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "secret": secret,
             "otpauth_url": pbx_core::mfa::otpauth_url(&target_id.to_string(), &issuer, &secret),
+            "pending": true,
+            "expires_in": 600,
         })),
+    )
+        .into_response()
+}
+
+// ---- TOTP enrolment confirmation (pending-secret activation) ----
+#[derive(Debug, Deserialize)]
+struct ConfirmRequest {
+    code: String,
+}
+
+/// Activates a pending enrolment: caller presents their full session token
+/// (an `mfa:pending` challenge token is NOT a session) plus a code from the
+/// staged secret. Only on success is `user_totp_secret` persisted.
+#[tracing::instrument(skip(headers, payload))]
+async fn mfa_confirm_handler(
+    headers: HeaderMap,
+    payload: Result<Json<ConfirmRequest>, JsonRejection>,
+) -> impl IntoResponse {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    let client = throttle_client(&headers);
+    let token = match bearer_or_cookie_token(&headers) {
+        Some(t) => t,
+        None => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    let claims = match pbx_core::auth::decode_test_token(&token) {
+        Ok(c) => c,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if pbx_core::auth::is_mfa_pending(&claims) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Json(body) = match payload {
+        Ok(b) => b,
+        Err(_) => {
+            tracing::warn!(client = %client, "mfa confirm operation rejected: invalid request");
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"detail": "invalid request"})),
+            )
+                .into_response();
+        }
+    };
+    let user_id = claims.sub.clone();
+    let Some(secret) = take_pending_enrol(&user_id) else {
+        tracing::warn!(client = %client, "mfa confirm rejected: no pending enrolment");
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "no pending enrolment"})),
+        )
+            .into_response();
+    };
+    if !pbx_core::mfa::verify_current(&secret, &body.code) {
+        tracing::warn!(user_id = %user_id, client = %client, "mfa confirm rejected: bad code");
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid code"})),
+        )
+            .into_response();
+    }
+    let Ok(uid) = user_id.parse::<uuid::Uuid>() else {
+        clear_pending_enrol(&user_id);
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let user = pbx_db::entities::users::Entity::find_by_id(uid)
+        .filter(pbx_db::entities::users::Column::DomainId.eq(domain))
+        .one(db)
+        .await
+        .unwrap_or(None);
+    let Some(u) = user else {
+        clear_pending_enrol(&user_id);
+        tracing::warn!(user_id = %user_id, client = %client, "mfa confirm rejected: user not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    let mut am: pbx_db::entities::users::ActiveModel = u.into();
+    am.user_totp_secret = Set(Some(secret));
+    am.updated_at = Set(crate::routing_db::now());
+    if am.update(db).await.is_err() {
+        tracing::error!(user_id = %user_id, client = %client, "mfa confirm failed: db update");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"detail": "confirm failed"})),
+        )
+            .into_response();
+    }
+    clear_pending_enrol(&user_id);
+    tracing::info!(user_id = %user_id, client = %client, "mfa enrolled");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"status": "mfa enrolled"})),
     )
         .into_response()
 }
@@ -806,9 +1127,11 @@ struct VerifyRequest {
 
 #[tracing::instrument(skip(payload))]
 async fn mfa_verify_handler(
+    headers: HeaderMap,
     payload: Result<Json<VerifyRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let client = throttle_client(&headers);
     let Json(body) = match payload {
         Ok(b) => b,
         Err(_) => {
@@ -822,15 +1145,20 @@ async fn mfa_verify_handler(
     };
     let claims = match pbx_core::auth::decode_test_token(&body.mfa_token) {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => {
+            tracing::warn!(client = %client, "mfa verify rejected: bad token");
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
     };
     if !pbx_core::auth::is_mfa_pending(&claims) {
+        tracing::warn!(client = %client, "mfa verify rejected: not a challenge token");
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let (Ok(user_id), Ok(domain_id)) = (
         claims.sub.parse::<uuid::Uuid>(),
         claims.domain_id.parse::<uuid::Uuid>(),
     ) else {
+        tracing::warn!(client = %client, "mfa verify rejected: bad subject");
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let db = crate::routing_db::conn().await;
@@ -846,10 +1174,14 @@ async fn mfa_verify_handler(
     let user = match user {
         Some(u) if u.enabled && pbx_core::mfa::verify_current(&secret, &body.code) => u,
         _ => {
-            tracing::warn!(user_id = %user_id, "mfa verify rejected");
+            tracing::warn!(user_id = %user_id, client = %client, "mfa verify rejected");
             return StatusCode::UNAUTHORIZED.into_response();
         }
     };
+    // Audit log: every successful second-factor step is recorded (failures
+    // warn above; throttle trips warn in `auth_throttle`). The fail2ban
+    // `ohngea-api` filter keys on `mfa verify rejected` + 401/403 lines.
+    tracing::info!(user_id = %user_id, client = %client, "mfa verify ok");
     let perms = user_permissions(db, user.user_uuid).await;
     let token = full_token_for(&user, &perms);
     let mut headers = HeaderMap::new();
@@ -968,9 +1300,11 @@ struct ResetConfirm {
 
 #[tracing::instrument(skip(payload))]
 async fn reset_confirm_handler(
+    headers: HeaderMap,
     payload: Result<Json<ResetConfirm>, JsonRejection>,
 ) -> impl IntoResponse {
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    let client = throttle_client(&headers);
     let invalid = || {
         (
             StatusCode::BAD_REQUEST,
@@ -984,6 +1318,7 @@ async fn reset_confirm_handler(
     };
     if body.new_password.len() < 8 {
         tracing::warn!(
+            client = %client,
             "reset confirm operation rejected: new_password must be at least 8 characters"
         );
         return (
@@ -994,7 +1329,10 @@ async fn reset_confirm_handler(
     }
     let rc = match pbx_core::mfa::decode_reset_token(&body.token) {
         Ok(c) => c,
-        Err(_) => return invalid(),
+        Err(_) => {
+            tracing::warn!(client = %client, "reset confirm rejected: bad token");
+            return invalid();
+        }
     };
     let (Ok(user_id), Ok(domain_id)) = (
         rc.sub.parse::<uuid::Uuid>(),
@@ -1014,6 +1352,7 @@ async fn reset_confirm_handler(
     // Single-use: the marker binds the token to the password hash at request
     // time; any intervening reset rotates the hash and fails closed here.
     if pbx_core::mfa::reset_marker(&u.password_hash) != rc.marker {
+        tracing::warn!(user_id = %user_id, client = %client, "reset confirm rejected: token reuse");
         return invalid();
     }
     let mut am: pbx_db::entities::users::ActiveModel = u.into();
@@ -1050,6 +1389,8 @@ pub fn auth_router() -> Router {
         .route("/api/v1/auth/logout", post(logout_handler))
         .route("/auth/mfa/enroll", post(mfa_enroll_handler))
         .route("/api/v1/auth/mfa/enroll", post(mfa_enroll_handler))
+        .route("/auth/mfa/confirm", post(mfa_confirm_handler))
+        .route("/api/v1/auth/mfa/confirm", post(mfa_confirm_handler))
         .route("/auth/mfa/verify", post(mfa_verify_handler))
         .route("/api/v1/auth/mfa/verify", post(mfa_verify_handler))
         .route("/auth/password-reset/request", post(reset_request_handler))
@@ -1064,10 +1405,18 @@ pub fn auth_router() -> Router {
         )
         .route("/docs", get(docs_redirect))
         .route("/redoc", get(docs_redirect))
+        // In-house fixed-window throttle for the anonymous auth endpoints.
+        // `route_layer` runs post-routing, so `auth_throttle` sees the real
+        // path and no-ops for every non-auth route. (lib.rs is NOT track-A4
+        // owned: the one-line `warn!` on 401/403 inside
+        // `request_log_middleware` there is documented as a follow-up in the
+        // A4 report instead of edited here.)
+        .route_layer(axum::middleware::from_fn(auth_throttle))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{throttle_check, throttle_client};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -1139,12 +1488,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mfa_enroll_login_verify_roundtrip() {
+    async fn mfa_enroll_confirm_verify_roundtrip() {
         let admin = admin_token().await;
         let username = uniq("mfa");
         let uid = create_user(&admin, &username, "Secret123!", None).await;
 
-        // enroll TOTP for the new user (admin holds user_edit via admin bypass)
+        // enroll stages a PENDING secret (does not activate it)
         let (s, v) = req(
             "POST",
             "/api/v1/auth/mfa/enroll",
@@ -1153,11 +1502,55 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK, "enroll: {v}");
+        assert_eq!(v["pending"], serde_json::json!(true));
         let secret = v["secret"].as_str().expect("secret").to_owned();
         assert!(v["otpauth_url"]
             .as_str()
             .unwrap()
             .starts_with("otpauth://totp/"));
+
+        // pre-confirm login still succeeds WITHOUT an MFA challenge: the
+        // secret is not active until confirmed.
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "Secret123!"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "pre-confirm login has no challenge: {v}");
+        let user_token = v["access_token"].as_str().unwrap().to_owned();
+
+        // wrong code cannot confirm
+        let (s, _) = req(
+            "POST",
+            "/api/v1/auth/mfa/confirm",
+            Some(&user_token),
+            serde_json::json!({"code": "000000"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // correct code activates the secret
+        let code = pbx_core::mfa::current_code(&secret).unwrap();
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/mfa/confirm",
+            Some(&user_token),
+            serde_json::json!({"code": code}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "confirm: {v}");
+
+        // pending entry is consumed: a second confirm finds nothing
+        let (s, _) = req(
+            "POST",
+            "/api/v1/auth/mfa/confirm",
+            Some(&user_token),
+            serde_json::json!({"code": code}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
         // password-only login now challenges with 202 + mfa_token
         let (s, v) = req(
@@ -1221,6 +1614,26 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "enroll: {v}");
         let secret = v["secret"].as_str().unwrap().to_owned();
 
+        // activate via confirm (self-service with the user's own token)
+        let (s, v) = req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            serde_json::json!({"username": username, "password": "Secret123!"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "pre-confirm login: {v}");
+        let user_token = v["access_token"].as_str().unwrap().to_owned();
+        let code = pbx_core::mfa::current_code(&secret).unwrap();
+        let (s, _) = req(
+            "POST",
+            "/api/v1/auth/mfa/confirm",
+            Some(&user_token),
+            serde_json::json!({"code": code}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
         let code = pbx_core::mfa::current_code(&secret).unwrap();
         let (s, v) = req(
             "POST",
@@ -1231,6 +1644,43 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "single-step login: {v}");
         assert!(v["access_token"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn throttle_window_trips_and_isolates_keys() {
+        let base = format!("unit:{}", uuid::Uuid::now_v7().simple());
+        let k = format!("{base}:login");
+        for _ in 0..5 {
+            assert!(throttle_check(&k, 5, 60));
+        }
+        assert!(!throttle_check(&k, 5, 60));
+        // a different key is unaffected
+        assert!(throttle_check(&format!("{base}:other"), 5, 60));
+    }
+
+    #[tokio::test]
+    async fn throttle_window_expires() {
+        let k = format!("unitexp:{}", uuid::Uuid::now_v7().simple());
+        assert!(throttle_check(&k, 1, 1));
+        assert!(!throttle_check(&k, 1, 1));
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(throttle_check(&k, 1, 1));
+    }
+
+    #[test]
+    fn throttle_client_prefers_forwarded_for() {
+        use axum::http::HeaderMap;
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            "203.0.113.7, 70.41.3.18".parse().unwrap(),
+        );
+        h.insert("x-real-ip", "198.51.100.9".parse().unwrap());
+        assert_eq!(throttle_client(&h), "203.0.113.7");
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-real-ip", "198.51.100.9".parse().unwrap());
+        assert_eq!(throttle_client(&h2), "198.51.100.9");
+        assert_eq!(throttle_client(&HeaderMap::new()), "direct");
     }
 
     #[tokio::test]

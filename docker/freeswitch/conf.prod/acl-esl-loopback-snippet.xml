@@ -1,0 +1,20 @@
+<!-- PROD-ONLY ACL snippet (track A4 recipe). NOT wired into the live stack:
+     the live docker/freeswitch/conf/autoload_configs/acl.conf.xml (e2e-all)
+     is consumed by the B/C suites and stays untouched. To apply, merge the
+     `esl-loopback` list below into the prod acl.conf.xml overlay alongside
+     conf.prod/event_socket.conf.xml (which references it via
+     apply-inbound-acl).
+
+     Single-host rule: only the API host's loopback may open ESL. The API and
+     FS share the box on turnkey installs, so 127.0.0.1/32 suffices; add the
+     API container/host IP explicitly on split hosts (and prefer a firewall
+     rule there instead of widening this list). -->
+<configuration name="acl.conf" description="Network Lists (prod ESL overlay)">
+  <network-lists>
+    <!-- ESL inbound: loopback only. Everything else denied by default. -->
+    <list name="esl-loopback" default="deny">
+      <node type="allow" cidr="127.0.0.1/32"/>
+      <node type="allow" cidr="::1/128"/>
+    </list>
+  </network-lists>
+</configuration>

@@ -1,0 +1,32 @@
+<!-- PROD-ONLY recipe file (track A4). NOT wired into the live compose stack:
+     docker/freeswitch/conf/autoload_configs/event_socket.conf.xml stays as-is
+     (the B/C suites depend on it). To apply on a prod host, mount this file
+     over the live path (or copy it into a prod overlay dir) per docs recipe.
+
+     Single-host prod ESL lockdown:
+       - listen ONLY on loopback (no host port publish for 8021 in compose);
+       - password rotated out of the default (@@ESL_PASSWORD@@ replaced at
+         deploy time from a secret store, never committed);
+       - loopback-only ACL so even a local non-API process on another
+         interface cannot log in.
+
+     Why NOT 127.0.0.1 inside compose: the API container dials ESL at the
+     FreeSWITCH *container IP* (freeswitch:8021), not the FS container's
+     loopback — binding 127.0.0.1 there severs the API's ESL control path
+     (reloadxml, sofia rescan, uuid_kill). The compose-safe prod posture is:
+     no `ports:` publish for 8021 (container-network only) + rotated secret +
+     this ACL on single-host; use the loopback bind below only when the API
+     and FS share a network namespace / host install (FreeBSD turnkey). -->
+<configuration name="event_socket.conf" description="Socket Client Event Interface (prod lockdown)">
+  <settings>
+    <!-- FreeBSD turnkey / single-host: loopback only.
+         Compose multi-container: keep 0.0.0.0 + NO host port publish (see note above). -->
+    <param name="listen-ip" value="127.0.0.1"/>
+    <param name="listen-port" value="8021"/>
+    <!-- Rotate at deploy time: pull from a secret store into this file.
+         Default "ClueCon" must never reach prod. Rotate quarterly and on
+         any staff/API-host change; restart freeswitch or `reload mod_event_socket`. -->
+    <param name="password" value="@@ESL_PASSWORD@@"/>
+    <param name="apply-inbound-acl" value="esl-loopback"/>
+  </settings>
+</configuration>
