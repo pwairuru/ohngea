@@ -31,17 +31,18 @@
 # `16384-16386/udp`).
 #
 # Env (12-factor):
-# - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD=ClueCon`
-#   reach the real switch from inside `rust-api`.
-# - `FS_XML_USER=freeswitch` / `FS_XML_PASSWORD=ClueCon` match
-#   `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml`
+# - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD` (required,
+#   no default) reach the real switch from inside `rust-api`.
+# - `FS_XML_USER` (default `freeswitch`) / `FS_XML_PASSWORD` (required, no
+#   default) must match `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml`
 #   `gateway-credentials` (and the CDR URL userinfo), so REGISTER-time
 #   Basic directory fetches authenticate.
-# - NOTE: `JWT_SECRET` defaults to a local dev value via `FS_JWT_SECRET`
-#   (NOT production) — release binaries refuse to boot with
-#   `test-secret`/empty/`dev-secret-change` (see rust/README.md
-#   Production runbook). Override with your own strong value for any
-#   shared environment.
+# - `JWT_SECRET` (required, no committed fallback) and `POSTGRES_PASSWORD`
+#   (required) come from the environment — release binaries refuse to boot
+#   with `test-secret`/empty/`dev-secret-change` (see rust/README.md
+#   Production runbook). Generate with `openssl rand -hex 32`.
+#   `JWT_SECRET` uses `FS_JWT_SECRET` (not `JWT_SECRET`) so the root `.env`
+#   placeholder cannot leak in via interpolation.
 #
 # 16k header tolerance: axum 0.8 serve has no max_buf_size hook — enforce at
 # the edge proxy with `large_client_header_buffers 4 16k;`
@@ -52,7 +53,7 @@ services:
     image: postgres:18-alpine
     environment:
       POSTGRES_USER: ohngea
-      POSTGRES_PASSWORD: ohngea
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong random value}"
       POSTGRES_DB: pbx_rust
     volumes:
       # postgres:18+ stores data in major-version subdirs: the volume MUST
@@ -90,20 +91,23 @@ services:
       # boot migrate panics) or `ohngea_rust` (stale single-migration
       # schema) or `pbx_live` (full alembic schema, whose column names
       # diverge, e.g. `call_center_queue_uuid` vs Rust `queue_id`).
-      DATABASE_URL: postgresql://ohngea:ohngea@db:5432/pbx_rust
-      # Local live-stack secret (NOT production): release binary refuses
-      # `test-secret`/empty/`dev-secret-change` (see rust/README.md Production
-      # runbook). Uses FS_JWT_SECRET (not JWT_SECRET) so the root .env
-      # placeholder cannot leak in via interpolation.
-      JWT_SECRET: ${FS_JWT_SECRET:-21573444aff16ec4875f00afebd145cc8121cb3cf339301092707a69fdc06efc}
+      # Password comes from the required `POSTGRES_PASSWORD` (same value
+      # as the `db` service above) — never committed here.
+      DATABASE_URL: "postgresql://ohngea:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong random value}@db:5432/pbx_rust"
+      # Required live-stack secret (no committed fallback): release binary
+      # refuses `test-secret`/empty/`dev-secret-change` (see rust/README.md
+      # Production runbook). Uses FS_JWT_SECRET (not JWT_SECRET) so the
+      # root .env placeholder cannot leak in via interpolation.
+      JWT_SECRET: "${FS_JWT_SECRET:?set FS_JWT_SECRET to a strong random value (openssl rand -hex 32)}"
       # Live switch (in-container DNS): the real FreeSWITCH below.
       FS_ESL_HOST: freeswitch
       FS_ESL_PORT: 8021
-      FS_ESL_PASSWORD: ClueCon
+      # Required: must match the switch `event_socket.conf.xml` password.
+      FS_ESL_PASSWORD: "${FS_ESL_PASSWORD:?set FS_ESL_PASSWORD to match event_socket.conf.xml}"
       # Must match xml_curl `gateway-credentials` (REGISTER-time Basic auth
       # on /api/internal/freeswitch/xml + mod_xml_cdr userinfo).
-      FS_XML_USER: freeswitch
-      FS_XML_PASSWORD: ClueCon
+      FS_XML_USER: ${FS_XML_USER:-freeswitch}
+      FS_XML_PASSWORD: "${FS_XML_PASSWORD:?set FS_XML_PASSWORD to match xml_curl gateway-credentials}"
     depends_on:
       db:
         condition: service_healthy
@@ -128,9 +132,10 @@ services:
       rust-api:
         condition: service_started
 
-  # Live-C SIP actor (Task 1): two auto-answer UAs (1001/1002, password
-  # 1234) that REGISTER against `freeswitch:5060` (internal profile, any
-  # tenant domain via mod_xml_curl) and answer bridged INVITEs with 200 OK
+  # Live-C SIP actor (Task 1): two auto-answer UAs (1001/1002, authenticating
+  # with their seeded per-extension passwords — never a hardcoded default)
+  # that REGISTER against `freeswitch:5060` (internal profile, any tenant
+  # domain via mod_xml_curl) and answer bridged INVITEs with 200 OK
   # + PCMU SDP. No host ports: SIP/RTP stay on the compose network.
   # Boot with: `docker compose -f rust/live-compose.yml up -d sipp`
   # (the B suite never starts it; the C test fails loudly without regs).

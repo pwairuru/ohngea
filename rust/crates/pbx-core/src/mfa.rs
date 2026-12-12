@@ -262,6 +262,11 @@ pub struct ResetClaims {
     pub domain_id: String,
     pub marker: String,
     pub purpose: String,
+    /// Token-type isolation counterpart to [`crate::auth::Claims::aud`]:
+    /// reset links carry `aud = "password-reset"` so the session decoder
+    /// rejects them (and this decoder rejects sessions). No serde default:
+    /// legacy tokens minted before `aud` existed fail closed here.
+    pub aud: String,
     pub exp: usize,
     pub iat: usize,
 }
@@ -278,14 +283,27 @@ pub fn reset_marker(password_hash: &str) -> String {
 
 fn reset_secret() -> Vec<u8> {
     // Same secret as access tokens (single JWT_SECRET ops surface).
+    // Release gate mirrors `crate::auth` exactly: missing, empty,
+    // `test-secret`, and `dev-secret-change` all panic in release builds.
     // Tests set JWT_SECRET implicitly via the debug fallback.
     if let Ok(s) = std::env::var("JWT_SECRET") {
         let t = s.trim().to_owned();
         if !t.is_empty() {
+            #[cfg(not(debug_assertions))]
+            if t == "test-secret" || t == "dev-secret-change" {
+                panic!("FATAL: JWT_SECRET must be set to a strong random value in release builds");
+            }
             return t.into_bytes();
         }
     }
-    "test-secret".to_string().into_bytes()
+    #[cfg(debug_assertions)]
+    {
+        "test-secret".to_string().into_bytes()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        panic!("FATAL: JWT_SECRET must be set to a strong random value in release builds");
+    }
 }
 
 fn reset_now() -> usize {
@@ -304,6 +322,7 @@ pub fn encode_reset_token(sub: &str, domain_id: &str, marker: &str, ttl_secs: i6
         domain_id: domain_id.to_owned(),
         marker: marker.to_owned(),
         purpose: RESET_PURPOSE.to_owned(),
+        aud: crate::auth::RESET_AUD.to_owned(),
         exp: (now + ttl_secs).max(0) as usize,
         iat: now.max(0) as usize,
     };
@@ -315,17 +334,27 @@ pub fn encode_reset_token(sub: &str, domain_id: &str, marker: &str, ttl_secs: i6
     .unwrap()
 }
 
-/// Verify signature + expiry + purpose tag. Marker-vs-DB comparison is the
+/// Verify signature + expiry + purpose tag + audience. Marker-vs-DB comparison is the
 /// caller's job (it needs the live user row).
 pub fn decode_reset_token(token: &str) -> Result<ResetClaims, String> {
+    // Same jsonwebtoken-11 audience trap as the session decoder: with no
+    // expected audience configured, `Validation::default()` rejects any
+    // token carrying `aud` — and reset tokens always carry one now.
+    let mut validation = jsonwebtoken::Validation::default();
+    validation.set_audience(&[crate::auth::RESET_AUD]);
     let data = jsonwebtoken::decode::<ResetClaims>(
         token,
         &jsonwebtoken::DecodingKey::from_secret(&reset_secret()),
-        &jsonwebtoken::Validation::default(),
+        &validation,
     )
     .map_err(|e| e.to_string())?;
     if data.claims.purpose != RESET_PURPOSE {
         return Err("wrong token purpose".to_string());
+    }
+    // Token-type isolation: a session/MFA token (aud=access) must never
+    // decode as a reset link, even though both share JWT_SECRET.
+    if data.claims.aud != crate::auth::RESET_AUD {
+        return Err("wrong token audience".to_string());
     }
     Ok(data.claims)
 }

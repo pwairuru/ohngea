@@ -7,7 +7,7 @@ extensions 1001/1002 (digest auth) → FS originates and bridges a real call →
 
 ```
 phone1001(1001)   phone1002(1002)
-     │ REGISTER        │ REGISTER          (password 1234 — see note)
+     │ REGISTER        │ REGISTER          (password $SIP_PASSWORD — see note)
      ▼                 ▼
  ┌─────────────────────────────┐   directory/dialplan   ┌──────────────┐
  │ freeswitch (sofia internal) │ ─────────────────────► │ api :8000    │
@@ -27,9 +27,8 @@ make e2e-down
 ```
 
 `make e2e-up` runs `tests/e2e/seed.py`: bootstraps or reuses domain
-`test.example.com` (admin/admin), creates extensions **1001**/**1002** and resets
-their SIP passwords to the directory default (`1234`, hardcoded by
-`app/freeswitch/xml_builder.py`), seeds dialplan `^(\d{3,4})$ →
+`test.example.com` (admin credentials from `E2E_ADMIN`/`E2E_PASSWORD`), creates extensions **1001**/**1002** and resets
+their SIP passwords to `$SIP_PASSWORD` (served by `app/freeswitch/xml_builder.py`), seeds dialplan `^(\d{3,4})$ →
 bridge(user/$1@${domain_name})` in context `<domain>`, plus a `sip_profiles`
 DB row mirroring the static FS profile. Domain names are NOT pinned into the
 FreeSWITCH conf — any tenant domain works because registered channels carry
@@ -70,7 +69,7 @@ docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs freeswitch p
 docker compose ... exec freeswitch fs_cli -x "sofia global siptrace on"
 ```
 
-- **SIP password** — directory builder hardcodes `"1234"`; seed PATCHes extensions to it.
+- **SIP password** — the directory builder serves the per-extension secret; seed PATCHes extensions to `$SIP_PASSWORD`.
 - **`USER_NOT_REGISTERED` / 480** — phone containers down; they retry registration every 3 s at boot and re-register every 240 s.
 - **Dialplan miss** — valkey caches xml responses for 60s (`app/freeswitch/cache.py`); wait or flush. Extension/dialplan writes invalidate automatically.
 - **No CDR arriving** — do NOT `reload mod_xml_cdr`; its event bindings break until container restart (`docker compose ... restart freeswitch`). Failed posts land in `/tmp/*.cdr.xml` inside the FS container (err-log-dir).
@@ -93,7 +92,7 @@ Linphone → Preferences → SIP account:
 - Username: `1003`
 - Domain: `test.example.com`
 - Proxy: `sip:192.168.100.82:5060`
-- Password: `1234`
+- Password: `$SIP_PASSWORD` (the seeded per-extension secret — never a default)
 - Transport: UDP
 - Disable IPv6
 - Audio codecs: PCMU first

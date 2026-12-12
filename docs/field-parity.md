@@ -91,13 +91,13 @@ Modern has voicemail_id/password/enabled/greeting_id/toll_allow/mail_to/file etc
 # create extension
 curl -X POST http://localhost:8000/api/v1/extensions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"extension":"1009","effective_caller_id_name":"Verify","password":"Test123!Test123!Test0","call_timeout":30,"toll_allow":"domestic","forward_all_destination":"2000","forward_all_enabled":true}'
 
-# fetch what FS sees
-curl -u freeswitch:ClueCon "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=1009@test.local" | grep -E "password|toll_allow|forward_all|call_timeout"
+# fetch what FS sees (Basic user/pass from the environment)
+curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=1009@test.local" | grep -E "password|toll_allow|forward_all|call_timeout"
 
 # domain-wide
-curl -u freeswitch:ClueCon "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=test.local"
+curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=test.local"
 ```
-Expected: `<param name="password" value="Test123!..."/>` not 1234; `<variable name="toll_allow" value="domestic"/>` etc.
+Expected: `<param name="password" value="Test123!..."/>` (the stored secret, never a hardcoded default); `<variable name="toll_allow" value="domestic"/>` etc.
 
 ### 2. Check Valkey cache invalidation
 ```bash
@@ -109,11 +109,11 @@ Logs: `docker compose logs api | grep freeswitch`
 
 ### 3. Live SIP registration (E2E)
 ```bash
-make e2e-up   # seeds 1001/1002 with passwords from API (now real, not 1234 unless fallback)
+make e2e-up   # seeds 1001/1002 with real per-extension passwords from the API
 # check FS
 docker compose -f docker-compose.yml -f docker-compose.e2e.yml exec freeswitch fs_cli -x "sofia status"
 docker compose exec freeswitch fs_cli -x "sofia xmlstatus"
-# sipp registers with password from DB (update docker/sipp/*.csv if not 1234)
+# sipp registers with the password from DB (export SIP_PASSWORD to match the seeded row)
 make e2e-call  # originate 1001->1002, verify CDR via GET /api/v1/cdr
 ```
 

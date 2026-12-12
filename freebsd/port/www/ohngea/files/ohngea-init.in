@@ -16,7 +16,10 @@ load_rc_config $name
 : ${ohngea_init_enable:=YES}
 : ${ohngea_init_domain:=pbx.local}
 : ${ohngea_init_admin:=admin}
-: ${ohngea_init_password:=ohngea}
+# Empty (default) generates a strong password on first boot (printed in the
+# ready banner + url.txt). A custom value must be 12+ chars — the API
+# rejects shorter bootstrap passwords with 422 instead of admin/admin.
+: ${ohngea_init_password:=}
 : ${ohngea_env_file:=%%ETCDIR%%/ohngea.env}
 
 # Minimal JSON string escaping for the bootstrap POST body.
@@ -25,7 +28,8 @@ json_escape() {
 }
 
 ohngea_init_start() {
-    # Idempotence: never rerun once done — keeps the existing JWT_SECRET.
+    # Idempotence: never rerun once done. Existing strong secrets are kept;
+    # leftover factory placeholders are still rotated (never kept by design).
     if [ -f /var/db/ohngea/.init_done ]; then
         echo "ohngea_init: already done, skipping"
         return 0
@@ -33,7 +37,49 @@ ohngea_init_start() {
 
     echo "== Ohngea first-boot init =="
 
-    # 1) postgres: initdb only when datadir missing, then start + wait.
+    # 1) env first (role creation below needs the final DB password):
+    # create from sample only when missing, then rotate any leftover
+    # factory placeholders. A stale pre-existing file never keeps a default
+    # secret this way — only already-strong values are kept as-is.
+    if [ ! -f "${ohngea_env_file}" ]; then
+        echo "Creating ${ohngea_env_file}..."
+        mkdir -p "$(dirname "${ohngea_env_file}")"
+        cp %%ETCDIR%%/ohngea.env.sample "${ohngea_env_file}"
+        chmod 640 "${ohngea_env_file}"
+        chown ohngea:ohngea "${ohngea_env_file}"
+    fi
+    # Replace KEY=<placeholder> with a fresh secret (first match wins).
+    # FreeBSD sed -i '' (with a GNU fallback).
+    rotate_placeholder() {
+        _key="$1"; _len="$2"; shift 2
+        for _old in "$@"; do
+            if grep -q "^${_key}=${_old}$" "${ohngea_env_file}" 2>/dev/null; then
+                _new=$(openssl rand -hex "${_len}")
+                sed -i '' "s/^${_key}=${_old}$/${_key}=${_new}/" "${ohngea_env_file}" 2>/dev/null || sed -i "s/^${_key}=${_old}$/${_key}=${_new}/" "${ohngea_env_file}"
+                echo "Rotated ${_key} placeholder (${_old})"
+                break
+            fi
+        done
+    }
+    rotate_placeholder JWT_SECRET 32 dev-secret-change test-secret CHANGE_ME
+    rotate_placeholder FS_ESL_PASSWORD 24 ClueCon CHANGE_ME
+    rotate_placeholder FS_XML_PASSWORD 24 ClueCon CHANGE_ME
+    # Database password: fresh value for the placeholder, kept in sync with
+    # DATABASE_URL (which carries the same credential, not a reference).
+    if grep -q "^POSTGRES_PASSWORD=CHANGE_ME$" "${ohngea_env_file}" 2>/dev/null; then
+        DB_PW=$(openssl rand -hex 24)
+        sed -i '' "s/^POSTGRES_PASSWORD=CHANGE_ME$/POSTGRES_PASSWORD=${DB_PW}/" "${ohngea_env_file}" 2>/dev/null || sed -i "s/^POSTGRES_PASSWORD=CHANGE_ME$/POSTGRES_PASSWORD=${DB_PW}/" "${ohngea_env_file}"
+        sed -i '' "s|ohngea:CHANGE_ME@|ohngea:${DB_PW}@|" "${ohngea_env_file}" 2>/dev/null || sed -i "s|ohngea:CHANGE_ME@|ohngea:${DB_PW}@|" "${ohngea_env_file}"
+        echo "Rotated POSTGRES_PASSWORD placeholder"
+    fi
+    DB_PW=$(sed -n 's/^POSTGRES_PASSWORD=//p' "${ohngea_env_file}" 2>/dev/null | tail -1)
+    if [ -z "${DB_PW}" ] || [ "${DB_PW}" = "CHANGE_ME" ]; then
+        # Pre-placeholder env files (old sample): fall back to the password
+        # embedded in DATABASE_URL so role creation matches the app DSN.
+        DB_PW=$(sed -n 's#^DATABASE_URL=.*://[^:]*:\([^@]*\)@.*#\1#p' "${ohngea_env_file}" 2>/dev/null | tail -1)
+    fi
+
+    # 2) postgres: initdb only when datadir missing, then start + wait.
     if [ ! -d /var/db/postgres/data18/base ]; then
         echo "Initializing PostgreSQL 18..."
         service postgresql initdb 2>&1 | tail -20
@@ -44,25 +90,12 @@ ohngea_init_start() {
         sleep 1
     done
 
-    # role/db only when missing.
+    # role/db only when missing (password from the env file, never hardcoded).
     if ! psql -U postgres -h 127.0.0.1 -lqt 2>&1 | cut -d \| -f1 | grep -qw ohngea; then
         echo "Creating ohngea DB role..."
-        psql -U postgres -h 127.0.0.1 -c "CREATE USER ohngea WITH PASSWORD 'ohngea';" 2>&1 | tail -5
+        psql -U postgres -h 127.0.0.1 -c "CREATE USER ohngea WITH PASSWORD '${DB_PW}';" 2>&1 | tail -5
         psql -U postgres -h 127.0.0.1 -c "CREATE DATABASE ohngea OWNER ohngea;" 2>&1 | tail -5
         psql -U postgres -h 127.0.0.1 -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;" ohngea 2>&1 | tail -5
-    fi
-
-    # 2) env: create from sample only when missing; never rewrite an
-    # existing file (stale sentinel keeps old JWT_SECRET by design).
-    if [ ! -f "${ohngea_env_file}" ]; then
-        echo "Creating ${ohngea_env_file}..."
-        mkdir -p "$(dirname "${ohngea_env_file}")"
-        cp %%ETCDIR%%/ohngea.env.sample "${ohngea_env_file}"
-        SECRET=$(openssl rand -hex 32)
-        # FreeBSD sed -i ''
-        sed -i '' "s/dev-secret-change/${SECRET}/" "${ohngea_env_file}" 2>/dev/null || sed -i "s/dev-secret-change/${SECRET}/" "${ohngea_env_file}"
-        chmod 640 "${ohngea_env_file}"
-        chown ohngea:ohngea "${ohngea_env_file}"
     fi
 
     # 3) pbx-api migrates on boot — start it, then poll /health.
@@ -74,6 +107,11 @@ ohngea_init_start() {
     done
 
     # 4) bootstrap: POST once when status says so; 201 + 409 both ok.
+    # An empty admin password generates a strong one (printed below) — the
+    # API 422s short passwords, so a weak default must never be posted.
+    if [ -z "${ohngea_init_password}" ]; then
+        ohngea_init_password=$(openssl rand -hex 12)
+    fi
     BOOTSTRAP_OK=1
     if fetch -o - http://127.0.0.1:8000/api/v1/domains/bootstrap/status 2>&1 | grep -q '"needs_setup"[[:space:]]*:[[:space:]]*true'; then
         echo "Bootstrapping domain ${ohngea_init_domain} admin ${ohngea_init_admin}..."

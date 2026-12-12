@@ -76,5 +76,5 @@ Registry parity OK (all 9 in `plugins.rs` manifests). Functional: only `example`
 ## Compose
 
 `docker-compose.yml` full stack (db/valkey/freeswitch-mock/minio/api/frontend/mailpit/worker).
-`rust/docker-compose.rust.yml` overlay only (`rust-api :8000`, `JWT_SECRET=test-secret`, missing VALKEY/S3/ESL/SMTP, port clash, no healthcheck/frontend entry).
+`rust/docker-compose.rust.yml` overlay only (`rust-api :8000`, `JWT_SECRET=${FS_JWT_SECRET:?}` required, missing VALKEY/S3/ESL/SMTP, port clash, no healthcheck/frontend entry).
 Legacy `fusionpbx/` 266M 1248 `.php` gitignored — reference only.

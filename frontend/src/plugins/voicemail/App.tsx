@@ -19,7 +19,7 @@ export default function VoicemailPlugin() {
   const [q, setQ] = React.useState("");
   const [form, setForm] = React.useState({
     voicemail_id: "1001",
-    voicemail_password: "1234",
+    voicemail_password: "",
     description: "",
     greeting_id: "",
     toll_allow: "",
@@ -60,11 +60,18 @@ export default function VoicemailPlugin() {
   const create = async () => {
     try {
       setError(null);
+      // No default password (placeholder "1234" is a hint only): the
+      // mailbox PIN is required — the API 422s a missing secret.
+      const password = form.voicemail_password.trim();
+      if (!password) {
+        setError("Password/PIN is required");
+        return;
+      }
       const domain_id = await getDomainId();
       const payload: any = {
         domain_id,
         voicemail_id: form.voicemail_id,
-        voicemail_password: form.voicemail_password,
+        voicemail_password: password,
         enabled: form.enabled,
         description: form.description || null,
         greeting_id: form.greeting_id ? Number(form.greeting_id) : null,
@@ -78,7 +85,7 @@ export default function VoicemailPlugin() {
       }
       // legacy aliases for robustness
       payload.mailbox = form.voicemail_id;
-      payload.password = form.voicemail_password;
+      payload.password = password;
       await apiFetch("/voicemails", {
         method: "POST",
         body: JSON.stringify(payload),

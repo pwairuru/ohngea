@@ -1,7 +1,7 @@
 //! ESL client: trait + mock + real TCP fallback.
 //!
 //! Mirrors `app/freeswitch/esl_client.py` (`api`/`bgapi`/`reloadxml`/
-//! `sofia_rescan`, auth `ClueCon` on 8021) and `mock_esl_server.py`
+//! `sofia_rescan`, auth over ESL on 8021 with `FS_ESL_PASSWORD`) and `mock_esl_server.py`
 //! (`REGISTRATIONS`/`CHANNELS`, `handle_originate`/`kill`/
 //! `conference_list`). `MockEs` is the in-memory equivalent of the
 //! Python mock server; `RealEs` dials TCP 8021 and callers fall back
@@ -313,8 +313,11 @@ impl EsClient for MockEsClient {
     }
 }
 
-/// Real TCP ESL client (host 127.0.0.1, port 8021, auth `ClueCon`).
+/// Real TCP ESL client (host 127.0.0.1, port 8021).
 /// Connect failures fall back to the mock (graceful degradation).
+/// Auth never uses a default password: `from_env` fails closed (empty
+/// password, loud warn) when `FS_ESL_PASSWORD` is unset so a misconfigured
+/// release can never real-auth with the factory default.
 #[derive(Clone, Debug)]
 pub struct RealEs {
     pub host: String,
@@ -332,13 +335,21 @@ impl RealEs {
     }
 
     pub fn from_env() -> Self {
+        let password = std::env::var("FS_ESL_PASSWORD").unwrap_or_default();
+        if password.trim().is_empty() {
+            // Fail closed, loudly: never fall back to the factory default —
+            // an empty password cannot auth, and the warn names the fix.
+            eprintln!(
+                "WARN: FS_ESL_PASSWORD is unset or empty — ESL auth will fail closed (no default password attempted)"
+            );
+        }
         Self {
             host: std::env::var("FS_ESL_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
             port: std::env::var("FS_ESL_PORT")
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(8021),
-            password: std::env::var("FS_ESL_PASSWORD").unwrap_or_else(|_| "ClueCon".to_owned()),
+            password,
         }
     }
 }

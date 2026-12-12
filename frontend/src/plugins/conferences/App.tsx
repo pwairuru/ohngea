@@ -20,7 +20,7 @@ export default function ConferencesPlugin() {
   const [form, setForm] = React.useState({
     conference_name: "sales-conf",
     conference_extension: "3000",
-    conference_pin_number: "1234",
+    conference_pin_number: "",
     conference_profile: "default",
     conference_flags: "",
     conference_enabled: true,
@@ -60,12 +60,19 @@ export default function ConferencesPlugin() {
   const create = async () => {
     try {
       setError(null);
+      const pin = form.conference_pin_number.trim();
+      // No default PIN (placeholder "1234" is a hint only): a provided PIN
+      // must be digits so the switch accepts it.
+      if (pin !== "" && !/^\d+$/.test(pin)) {
+        setError("PIN must be digits only");
+        return;
+      }
       const domain_id = await getDomainId();
       const payload: any = {
         domain_id,
         conference_name: form.conference_name,
         conference_extension: form.conference_extension,
-        conference_pin_number: form.conference_pin_number || null,
+        conference_pin_number: pin || null,
         conference_profile: form.conference_profile || "default",
         conference_enabled: form.conference_enabled,
         conference_description: form.conference_description || null,
@@ -73,7 +80,7 @@ export default function ConferencesPlugin() {
         // legacy/alias fields for robustness
         name: form.conference_name,
         extension: form.conference_extension,
-        pin_number: form.conference_pin_number,
+        pin_number: pin || null,
         profile: form.conference_profile,
         enabled: form.conference_enabled,
         description: form.conference_description,

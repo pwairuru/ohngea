@@ -44,19 +44,23 @@ sysrc ohngea_enable=YES ohngea_init_enable=YES
 # 2) init postgres (first time)
 service postgresql initdb
 service postgresql start
-psql -U postgres -c "CREATE USER ohngea WITH PASSWORD 'ohngea';"
+# Generate once, reuse for role + env below (never commit the value):
+DB_PW=$(openssl rand -hex 24)
+psql -U postgres -c "CREATE USER ohngea WITH PASSWORD '${DB_PW}';"
 psql -U postgres -c "CREATE DATABASE ohngea OWNER ohngea;"
 psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;" ohngea
 
 # 3) config — JWT_SECRET gate: the release binary exits 1 on empty,
-# test-secret, or dev-secret-change. Always set a fresh secret:
+# test-secret, dev-secret-change, or a leftover CHANGE_ME. Always set fresh secrets:
 cp /usr/local/etc/ohngea/ohngea.env.sample /usr/local/etc/ohngea/ohngea.env
-# JWT_SECRET=$(openssl rand -hex 32) — replace dev-secret-change in ohngea.env
+# Replace every CHANGE_ME (JWT_SECRET, POSTGRES_PASSWORD, FS_ESL_PASSWORD,
+# FS_XML_PASSWORD) — e.g. JWT_SECRET=$(openssl rand -hex 32) — and set
+# DATABASE_URL=postgresql://ohngea:${DB_PW}@localhost:5432/ohngea
 vi /usr/local/etc/ohngea/ohngea.env
 chmod 640 /usr/local/etc/ohngea/ohngea.env
 chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
 # DATABASE_URL ruling: postgresql:// scheme only — never postgresql+asyncpg://.
-# e.g. DATABASE_URL=postgresql://ohngea:ohngea@localhost:5432/ohngea
+# e.g. DATABASE_URL=postgresql://ohngea:${POSTGRES_PASSWORD}@localhost:5432/ohngea
 
 # 4) migrate — none needed: pbx-api runs SeaORM Migrator up on boot.
 # To apply pending migrations, restart: service ohngea restart

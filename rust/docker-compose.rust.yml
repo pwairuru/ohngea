@@ -15,8 +15,11 @@ services:
       # RULING: sqlx scheme — postgresql:// (NOT postgresql+asyncpg://, which
       # is a Python/SQLAlchemy scheme). pbx-api still normalizes legacy
       # postgresql+asyncpg:// / postgresql:// → postgres:// for SeaORM.
-      DATABASE_URL: postgresql://ohngea:ohngea@db:5432/ohngea
-      JWT_SECRET: test-secret
+      # Secrets are required with no committed fallback: set FS_JWT_SECRET /
+      # POSTGRES_PASSWORD (to the base `db` service password) before up.
+      # Release binaries refuse `test-secret`/empty/`dev-secret-change`.
+      DATABASE_URL: "postgresql://ohngea:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to the db service password}@db:5432/ohngea"
+      JWT_SECRET: "${FS_JWT_SECRET:?set FS_JWT_SECRET to a strong random value (openssl rand -hex 32)}"
     depends_on:
       db:
         condition: service_healthy

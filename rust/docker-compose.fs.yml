@@ -26,16 +26,19 @@
 # - SIP/RTP mirror `docker-compose.e2e.yml` (`5060/udp`, `16384-16386/udp`).
 #
 # Env (12-factor; see root `.env.example` for local defaults):
-# - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD=ClueCon`
-#   reach the real switch from inside `rust-api`.
-# - `FS_XML_USER=freeswitch` / `FS_XML_PASSWORD=ClueCon` match
-#   `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml`
+# - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD` (required,
+#   no default) reach the real switch from inside `rust-api`.
+# - `FS_XML_USER` (default `freeswitch`) / `FS_XML_PASSWORD` (required, no
+#   default) must match `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml`
 #   `gateway-credentials` (and the CDR URL userinfo), so REGISTER-time
 #   Basic directory fetches authenticate.
-# - NOTE: `JWT_SECRET=test-secret` is local-parity only — release binaries
-#   refuse to boot with it (see rust/README.md Production runbook). The
-#   live overlay defaults `JWT_SECRET` to `${JWT_SECRET:-<dev-hex>}`; override
-#   with your own strong value for any shared environment.
+# - `JWT_SECRET` is required (no committed fallback) — release binaries
+#   refuse to boot with `test-secret`/empty/`dev-secret-change` (see
+#   rust/README.md Production runbook). The live overlay takes
+#   `JWT_SECRET` from `FS_JWT_SECRET` so the root `.env` placeholder
+#   cannot leak in via interpolation. `POSTGRES_PASSWORD` is required and
+#   interpolated into `DATABASE_URL`. Generate both with
+#   `openssl rand -hex 32`.
 #
 # 16k header tolerance: axum 0.8 serve has no max_buf_size hook — enforce at
 # the edge proxy with `large_client_header_buffers 4 16k;`
@@ -93,20 +96,23 @@ services:
       # boot migrate panics) or `ohngea_rust` (stale single-migration
       # schema) or `pbx_live` (full alembic schema, whose column names
       # diverge, e.g. `call_center_queue_uuid` vs Rust `queue_id`).
-      DATABASE_URL: postgresql://ohngea:ohngea@db:5432/pbx_rust
-      # Local live-stack secret (NOT production): release binary refuses
-      # `test-secret`/empty/`dev-secret-change` (see rust/README.md Production
-      # runbook). Uses FS_JWT_SECRET (not JWT_SECRET) so the root .env
-      # placeholder cannot leak in via interpolation.
-      JWT_SECRET: ${FS_JWT_SECRET:-21573444aff16ec4875f00afebd145cc8121cb3cf339301092707a69fdc06efc}
+      # Password comes from the required `POSTGRES_PASSWORD` (same value the
+      # base `db` service was created with) — never committed here.
+      DATABASE_URL: "postgresql://ohngea:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to the db service password}@db:5432/pbx_rust"
+      # Required live-stack secret (no committed fallback): release binary
+      # refuses `test-secret`/empty/`dev-secret-change` (see rust/README.md
+      # Production runbook). Uses FS_JWT_SECRET (not JWT_SECRET) so the
+      # root .env placeholder cannot leak in via interpolation.
+      JWT_SECRET: "${FS_JWT_SECRET:?set FS_JWT_SECRET to a strong random value (openssl rand -hex 32)}"
       # Live switch (in-container DNS): the real FreeSWITCH above.
       FS_ESL_HOST: freeswitch
       FS_ESL_PORT: 8021
-      FS_ESL_PASSWORD: ClueCon
+      # Required: must match the switch `event_socket.conf.xml` password.
+      FS_ESL_PASSWORD: "${FS_ESL_PASSWORD:?set FS_ESL_PASSWORD to match event_socket.conf.xml}"
       # Must match xml_curl `gateway-credentials` (REGISTER-time Basic auth
       # on /api/internal/freeswitch/xml + mod_xml_cdr userinfo).
-      FS_XML_USER: freeswitch
-      FS_XML_PASSWORD: ClueCon
+      FS_XML_USER: ${FS_XML_USER:-freeswitch}
+      FS_XML_PASSWORD: "${FS_XML_PASSWORD:?set FS_XML_PASSWORD to match xml_curl gateway-credentials}"
     depends_on:
       db:
         condition: service_healthy

@@ -110,6 +110,7 @@ async fn inner_layer_403_carries_request_id_and_log_line() {
             exp: 0,
             iat: 0,
             jti: None,
+            aud: pbx_core::auth::ACCESS_AUD.to_string(),
         };
         match pbx_api::tenant::deny_if_missing(&claims, "extension_view") {
             Some((s, j)) => (s, j).into_response(),

@@ -148,8 +148,9 @@ curl -X PUT "http://localhost:8000/api/v1/domains/{id}/plugins/call_center?enabl
 
 ## FreeSWITCH internal (Basic auth)
 ```bash
-curl -u freeswitch:ClueCon "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=1000@tenant.example.com" -H "Accept: application/xml"
-curl -u freeswitch:ClueCon "http://localhost:8000/api/internal/freeswitch/xml?section=dialplan&key_value=tenant.example.com"
+# Credentials come from the environment — never commit real values.
+curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/freeswitch/xml?section=directory&key_value=1000@tenant.example.com" -H "Accept: application/xml"
+curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/freeswitch/xml?section=dialplan&key_value=tenant.example.com"
 ```
 
 ## Pagination, Idempotency, HATEOAS

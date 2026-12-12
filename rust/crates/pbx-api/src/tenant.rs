@@ -205,6 +205,18 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
+/// Constant-time credential equality: folds length and content differences
+/// into one accumulator over the full longer length (no early exit), so a
+/// wrong password costs the same walk as the right one.
+fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    // `==` here compares a single accumulated byte, not the secret.
+    diff == 0
+}
+
 /// FS internal guard: Bearer JWT (normal tenant path) OR Basic
 /// `FS_XML_USER`:`FS_XML_PASSWORD` (FreeSWITCH mod_xml_curl sends no JWT;
 /// Python parity `app/freeswitch/xml_router.py::check_fs_auth`).
@@ -233,11 +245,20 @@ pub async fn require_fs_or_tenant(
     };
     let user = std::env::var("FS_XML_USER").unwrap_or_else(|_| "freeswitch".to_owned());
     let pass = std::env::var("FS_XML_PASSWORD").unwrap_or_else(|_| "ClueCon".to_owned());
+    // Release fail-closed: the well-known factory defaults must never
+    // authenticate, whether they arrived via env or the debug fallback.
+    // (Debug keeps them so `cargo test` and local boots work unset.)
+    #[cfg(not(debug_assertions))]
+    if user == "freeswitch" && pass == "ClueCon" {
+        tracing::error!(
+            "FS XML auth misconfigured: factory default credentials are refused in release builds"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let want = format!("{user}:{pass}");
     let ok = b64_decode(b64)
-        .map(|b| b == want.as_bytes())
+        .map(|b| subtle_eq(&b, want.as_bytes()))
         .unwrap_or(false);
-    // Constant-time-ish: never short-circuit on env presence.
     if !ok {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -251,6 +272,7 @@ pub async fn require_fs_or_tenant(
         exp: 0,
         iat: 0,
         jti: None,
+        aud: pbx_core::auth::ACCESS_AUD.to_string(),
     };
     let db = crate::routing_db::conn().await;
     crate::routing_db::set_tenant(db, &claims).await;

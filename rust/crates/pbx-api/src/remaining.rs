@@ -469,13 +469,22 @@ async fn webrtc_credentials(
             )
                 .into_response();
         };
+        // Fail closed: never hand out a default SIP password. An extension
+        // without a stored secret is a 422, not a login with `1234`.
+        let Some(pwd) = e.password.filter(|p| !p.trim().is_empty()) else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"detail": "extension password not set"})),
+            )
+                .into_response();
+        };
         return (
             StatusCode::OK,
             Json(serde_json::json!({
                 "sip_uri": format!("sip:{}@{sip_domain}", e.extension),
                 "wss_url": wss_url,
                 "auth_user": e.extension,
-                "password": e.password.unwrap_or_else(|| "1234".to_owned()),
+                "password": pwd,
                 "display_name": e.effective_caller_id_name,
                 "expires_in": 3600,
                 "ice_servers": s.ice_servers.unwrap_or_else(|| serde_json::json!([{"urls": "stun:stun.l.google.com:19302"}])),

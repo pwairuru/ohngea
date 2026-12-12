@@ -22,7 +22,7 @@ npm --prefix frontend run build # tsc && vite 819kB 13 precache 852KiB ; docker 
 
 ## FreeSWITCH K8
 - `Deployment` `hostNetwork` or `RTPEngine/Kamailio` for RTP 16384-32768.
-- `xml_curl.conf.xml` `gateway-url http://api:8000/api/internal/freeswitch/xml` `bindings="directory|dialplan|configuration"` `gateway-credentials freeswitch:ClueCon` + IP allow.
+- `xml_curl.conf.xml` `gateway-url http://api:8000/api/internal/freeswitch/xml` `bindings="directory|dialplan|configuration"` `gateway-credentials $FS_XML_USER:$FS_XML_PASSWORD` + IP allow.
 - ESL `8021` for `reloadxml`, `sofia rescan`, `uuid_kill` via `app/freeswitch/esl_client.py`.
 - Rolling upgrade `sofia graceful` — control plane crash doesn't drop calls.
 

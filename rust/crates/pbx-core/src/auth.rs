@@ -19,6 +19,23 @@ pub struct Claims {
     /// legacy access tokens (stateless re-mint path) and MFA challenges.
     #[serde(default)]
     pub jti: Option<String>,
+    /// Token-type isolation: access tokens carry `aud = "access"`;
+    /// password-reset tokens carry `aud = "password-reset"`. Both decoders
+    /// enforce their expected value so a reset link can never double as a
+    /// session (and vice versa), even though both are HMAC'd with the same
+    /// `JWT_SECRET`. Legacy tokens without `aud` default to `"access"`.
+    #[serde(default = "default_access_aud")]
+    pub aud: String,
+}
+
+/// Expected `aud` for session / MFA-challenge tokens.
+pub const ACCESS_AUD: &str = "access";
+
+/// Expected `aud` for password-reset tokens (see `pbx_core::mfa`).
+pub const RESET_AUD: &str = "password-reset";
+
+fn default_access_aud() -> String {
+    ACCESS_AUD.to_string()
 }
 
 fn default_username() -> String {
@@ -33,12 +50,14 @@ fn jwt_secret() -> Vec<u8> {
     if let Ok(s) = std::env::var("JWT_SECRET") {
         let t = s.trim().to_owned();
         if !t.is_empty() {
-            // Release must never run on the well-known test value: the
-            // binary refuses to boot without a real secret (see
-            // pbx-api::main), this is defense-in-depth at the decode site.
+            // Release must never run on well-known values: the binary
+            // refuses to boot without a real secret (see pbx-api::main),
+            // this is defense-in-depth at the decode site. Mirrors the
+            // production gate exactly (empty/missing/test-secret/
+            // dev-secret-change all panic in release).
             #[cfg(not(debug_assertions))]
-            if t == "test-secret" {
-                panic!("FATAL: JWT_SECRET=test-secret is forbidden in release builds");
+            if t == "test-secret" || t == "dev-secret-change" {
+                panic!("FATAL: JWT_SECRET must be set to a strong random value in release builds");
             }
             return t.into_bytes();
         }
@@ -97,6 +116,7 @@ pub fn encode_claims_full(
         exp: now + ttl_secs as usize,
         iat: now,
         jti: jti.map(str::to_owned),
+        aud: ACCESS_AUD.to_owned(),
     };
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
@@ -129,18 +149,38 @@ pub fn encode_test_token() -> String {
 }
 
 pub fn decode_test_token(token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
+    // jsonwebtoken 11 `Validation::default()` has `validate_aud: true` with
+    // no expected audience, which rejects ANY token carrying `aud` — since
+    // we now stamp `aud = "access"` on every session token, the expected
+    // audience must be configured or every authed endpoint 401s.
+    let mut validation = jsonwebtoken::Validation::default();
+    validation.set_audience(&["access"]);
     let data = jsonwebtoken::decode::<Claims>(
         token,
         &jsonwebtoken::DecodingKey::from_secret(&jwt_secret()),
-        &jsonwebtoken::Validation::default(),
+        &validation,
     )?;
+    // Token-type isolation: a password-reset link (aud=password-reset, or a
+    // crafted token with reset purpose) must never decode as a session.
+    if data.claims.aud != ACCESS_AUD {
+        return Err(jsonwebtoken::errors::ErrorKind::InvalidAudience.into());
+    }
     Ok(data.claims)
 }
 
 // ---- bcrypt (parity with app/auth/service.py hash_password/verify_password) ----
+
+/// bcrypt silently truncates past 72 bytes; fail closed instead of hashing
+/// a prefix the user didn't type. Cost 12 (`DEFAULT_COST`) is kept.
+pub const MAX_PASSWORD_BYTES: usize = 72;
+
 pub fn hash_password(password: &str) -> String {
-    // Never persist plaintext: on bcrypt failure store an unverifiable random
-    // marker (verify_password always returns false for it).
+    // Never persist plaintext: on bcrypt failure (or over-long input, which
+    // bcrypt would truncate) store an unverifiable random marker
+    // (verify_password always returns false for it).
+    if password.len() > MAX_PASSWORD_BYTES {
+        return format!("unverifiable:{}:{}", now_secs(), uuid_fallback());
+    }
     bcrypt::hash(password, bcrypt::DEFAULT_COST)
         .unwrap_or_else(|_| format!("unverifiable:{}:{}", now_secs(), uuid_fallback()))
 }
@@ -156,5 +196,10 @@ fn uuid_fallback() -> String {
 }
 
 pub fn verify_password(plain: &str, hashed: &str) -> bool {
+    // Reject over-long candidates up front: the stored hash could only ever
+    // cover the first 72 bytes, so a longer input must never verify.
+    if plain.len() > MAX_PASSWORD_BYTES {
+        return false;
+    }
     bcrypt::verify(plain, hashed).unwrap_or(false)
 }
