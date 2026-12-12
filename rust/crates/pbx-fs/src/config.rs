@@ -718,6 +718,12 @@ pub struct AclNodeInput {
 }
 
 /// `acl.conf` document from access_control rows (Lua `acl.conf.lua` parity).
+///
+/// Security hardening (deny-by-default): nodes with an empty `cidr` are
+/// SKIPPED (never `0.0.0.0/0` — an empty CIDR must not open the list to
+/// the world), and nodes whose `node_type` is not exactly `allow`/`deny`
+/// are SKIPPED (never `allow` — unknown types must not open access).
+/// Skips warn on stderr so misconfigurations stay visible in the logs.
 #[must_use]
 pub fn build_acl_xml(acls: &[(AclInput, String)]) -> String {
     let mut out = String::from(
@@ -735,16 +741,22 @@ pub fn build_acl_xml(acls: &[(AclInput, String)]) -> String {
             esc(def)
         ));
         for n in &acl.nodes {
-            let t = if n.node_type.is_empty() {
-                "allow"
-            } else {
-                &n.node_type
-            };
-            let cidr = if n.cidr.is_empty() {
-                "0.0.0.0/0"
-            } else {
-                &n.cidr
-            };
+            let cidr = n.cidr.trim();
+            if cidr.is_empty() {
+                eprintln!(
+                    "build_acl_xml: skipping node with empty cidr in list '{}'",
+                    acl.name
+                );
+                continue;
+            }
+            let t = n.node_type.trim();
+            if t != "allow" && t != "deny" {
+                eprintln!(
+                    "build_acl_xml: skipping node with unknown type '{}' in list '{}'",
+                    n.node_type, acl.name
+                );
+                continue;
+            }
             out.push_str(&format!(
                 "                    <node type=\"{}\" cidr=\"{}\"/>\n",
                 esc(t),
@@ -757,4 +769,79 @@ pub fn build_acl_xml(acls: &[(AclInput, String)]) -> String {
         "            </network-lists>\n        </configuration>\n    </section>\n</document>\n",
     );
     out
+}
+
+#[cfg(test)]
+mod acl_hardening_tests {
+    use super::*;
+
+    fn list(name: &str, nodes: Vec<(&str, &str)>) -> (AclInput, String) {
+        (
+            AclInput {
+                name: name.to_owned(),
+                default: "deny".to_owned(),
+                nodes: nodes
+                    .into_iter()
+                    .map(|(t, c)| AclNodeInput {
+                        node_type: t.to_owned(),
+                        cidr: c.to_owned(),
+                    })
+                    .collect(),
+            },
+            "example.com".to_owned(),
+        )
+    }
+
+    #[test]
+    fn empty_cidr_never_becomes_open_cidr() {
+        let xml = build_acl_xml(&[list("t", vec![("allow", "")])]);
+        assert!(
+            !xml.contains("0.0.0.0/0"),
+            "empty cidr must not widen to 0.0.0.0/0: {xml}"
+        );
+        assert!(
+            !xml.contains("<node"),
+            "empty-cidr node must be skipped: {xml}"
+        );
+    }
+
+    #[test]
+    fn whitespace_cidr_is_skipped() {
+        let xml = build_acl_xml(&[list("t", vec![("allow", "   ")])]);
+        assert!(!xml.contains("<node"), "blank cidr skipped: {xml}");
+        assert!(!xml.contains("0.0.0.0/0"), "no open cidr: {xml}");
+    }
+
+    #[test]
+    fn unknown_node_type_never_allows() {
+        for bad in ["", " ", "ALLOW", "accept", "allow-all", "deny "] {
+            // Note: "deny " trims to "deny" and is accepted; the rest skip.
+            let xml = build_acl_xml(&[list("t", vec![(bad, "10.0.0.0/24")])]);
+            if bad.trim() == "allow" || bad.trim() == "deny" {
+                assert!(xml.contains("<node"), "{bad:?} trims valid: {xml}");
+            } else {
+                assert!(
+                    !xml.contains("<node"),
+                    "{bad:?} must be skipped, never allow: {xml}"
+                );
+            }
+        }
+        assert!(
+            !build_acl_xml(&[list("t", vec![("accept", "10.0.0.0/24")])]).contains("allow"),
+            "unknown type must not render allow"
+        );
+    }
+
+    #[test]
+    fn valid_allow_deny_nodes_still_render() {
+        let xml = build_acl_xml(&[list(
+            "t",
+            vec![("allow", "10.0.0.0/24"), ("deny", "192.168.0.1/32")],
+        )]);
+        assert!(xml.contains("type=\"allow\" cidr=\"10.0.0.0/24\""), "{xml}");
+        assert!(
+            xml.contains("type=\"deny\" cidr=\"192.168.0.1/32\""),
+            "{xml}"
+        );
+    }
 }

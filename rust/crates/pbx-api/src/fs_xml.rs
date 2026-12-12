@@ -1932,17 +1932,13 @@ mod dialplan_render_tests {
 /// `fs_xml_handler` (in-module direct calls with hand-built claims), not
 /// just the pure builders.
 ///
-/// Why direct handler calls instead of `test_app` + Bearer: the session
-/// middleware (`require_fs_or_tenant` → `decode_test_token`, owned by
-/// track A1) currently rejects every Bearer token in this working tree —
-/// A1's in-flight token-isolation change stamps `aud="access"` on
-/// encoded tokens while `Validation::default()` (jsonwebtoken 11)
-/// rejects any token carrying `aud` when no expected audience is
-/// configured. Until A1 lands the matching `set_audience` fix, HTTP tests
-/// would 401 for reasons unrelated to A3. The handler is invoked with the
-/// exact claims each auth path would mint (tenant UUID for Bearer, nil
-/// UUID for Basic), so tenant scoping, cache keys, and empty-doc deny are
-/// all exercised at handler level regardless.
+/// Why direct handler calls instead of `test_app` + Bearer: it keeps
+/// these tests independent of the session middleware (track A1,
+/// `require_fs_or_tenant` → `decode_test_token`), so middleware-side
+/// token-shape churn can never turn them into false 401s. The handler is
+/// invoked with the exact claims each auth path mints (tenant UUID for
+/// Bearer, nil UUID for Basic), so tenant scoping, cache keys, and
+/// empty-doc deny are all exercised at handler level regardless.
 ///
 /// Isolation: every test mints fresh tenant UUIDs (real-UUID `domain_id`
 /// claims, so `routing_db::domain` parses them directly) and unique row
