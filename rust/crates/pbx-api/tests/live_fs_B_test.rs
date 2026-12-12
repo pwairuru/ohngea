@@ -446,6 +446,410 @@ async fn cdr_B(token: &str) {
     assert!(found, "CDR {cdr_uuid} must poll NORMAL_CLEARING billsec>=1");
 }
 
+/// B-feature IVRs: seed `live-b-ivr` ext 9101 -> dialplan XML carries
+/// `ivr_menu_uuid=<uuid>` + `ivr_menu.lua`; `reloadxml` applied on live FS;
+/// `ivr.conf` serves the enabled menu. Cleanup: DELETE menu (fan-out
+/// dialplan cascades).
+#[allow(non_snake_case)]
+async fn ivr_B(token: &str, esl: &pbx_fs::esl::RealEs) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/ivr_menus",
+        serde_json::json!({"name": "live-b-ivr", "extension": "9101"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed ivr: {b}");
+    let ivr_uuid = b["ivr_menu_uuid"].as_str().unwrap().to_string();
+
+    let reloaded = esl.try_api("reloadxml").unwrap_or_default();
+    assert!(
+        reloaded.contains("+OK"),
+        "live FS must accept reloadxml, got {reloaded:?}"
+    );
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "dialplan fetch");
+    assert!(
+        xml.contains("9101") && xml.contains(&format!("ivr_menu_uuid={ivr_uuid}")),
+        "dialplan must carry the ivr glue: {xml}"
+    );
+    assert!(
+        xml.contains("ivr_menu.lua"),
+        "dialplan must run ivr_menu.lua: {xml}"
+    );
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=configuration&key_value=ivr.conf",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "ivr.conf fetch");
+    assert!(
+        xml.contains("live-b-ivr"),
+        "ivr.conf must serve the seeded menu: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/ivr_menus/{ivr_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete ivr: {s}"
+    );
+}
+
+/// B-feature ring groups: seed `live-b-rg` ext 9102 -> dialplan XML carries
+/// `ring_group_uuid=<uuid>` + lua glue. Cleanup: DELETE group (fan-out
+/// dialplan cascades).
+#[allow(non_snake_case)]
+async fn ring_group_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/ring_groups",
+        serde_json::json!({
+            "name": "live-b-rg", "extension": "9102",
+            "members": [{"destination": "9102"}],
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed ring group: {b}");
+    let rg_uuid = b["ring_group_uuid"].as_str().unwrap().to_string();
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "dialplan fetch");
+    assert!(
+        xml.contains("9102") && xml.contains(&format!("ring_group_uuid={rg_uuid}")),
+        "dialplan must carry the ring-group glue: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/ring_groups/{rg_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete ring group: {s}"
+    );
+}
+
+/// B-feature time conditions: seed `live-b-tc` 9103 -> backing dialplan
+/// renders `timezone=Africa/Nairobi` + `transfer` legs. Cleanup: DELETE
+/// (backing dialplan cascades).
+#[allow(non_snake_case)]
+async fn time_condition_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/time_conditions",
+        serde_json::json!({
+            "name": "live-b-tc", "dialplan_number": "9103", "dialplan_order": 210,
+            "context": "default", "timezone": "Africa/Nairobi",
+            "true_destination": "9101", "false_destination": "9102",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed time condition: {b}");
+    let tc_uuid = b["time_condition_uuid"].as_str().unwrap().to_string();
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "dialplan fetch");
+    assert!(
+        xml.contains("9103") && xml.contains("timezone=Africa/Nairobi") && xml.contains("transfer"),
+        "dialplan must render timezone + transfer legs: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/time_conditions/{tc_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete time condition: {s}"
+    );
+}
+
+/// B-feature call centers: seed queue `live-b-cc` ext 9104 -> dialplan XML
+/// carries `callcenter 9104@<domain>`; `reloadxml` applied on live FS;
+/// `callcenter.conf` serves the queue. Cleanup: DELETE queue (fan-out
+/// dialplan cascades).
+#[allow(non_snake_case)]
+async fn call_center_B(token: &str, esl: &pbx_fs::esl::RealEs) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/call_centers",
+        serde_json::json!({"queue_name": "live-b-cc", "queue_extension": "9104"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed queue: {b}");
+    let q_uuid = b["call_center_queue_uuid"].as_str().unwrap().to_string();
+
+    let reloaded = esl.try_api("reloadxml").unwrap_or_default();
+    assert!(
+        reloaded.contains("+OK"),
+        "live FS must accept reloadxml, got {reloaded:?}"
+    );
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "dialplan fetch");
+    assert!(
+        xml.contains("callcenter") && xml.contains("9104@"),
+        "dialplan must route to the callcenter queue: {xml}"
+    );
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=configuration&key_value=callcenter.conf",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "callcenter.conf fetch");
+    assert!(
+        xml.contains("live-b-cc"),
+        "callcenter.conf must serve the seeded queue: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/call_centers/{q_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete queue: {s}"
+    );
+}
+
+/// B-feature conferences: seed `live-b-conf` ext 9105 -> dialplan XML
+/// carries `conference 9105@<domain>@<profile>`; `reloadxml` applied on
+/// live FS. Cleanup: DELETE conference (fan-out dialplan cascades).
+#[allow(non_snake_case)]
+async fn conference_B(token: &str, esl: &pbx_fs::esl::RealEs) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/conferences",
+        serde_json::json!({
+            "conference_name": "live-b-conf", "conference_extension": "9105",
+            "conference_profile": "default",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed conference: {b}");
+    let conf_uuid = b["conference_uuid"].as_str().unwrap().to_string();
+
+    let reloaded = esl.try_api("reloadxml").unwrap_or_default();
+    assert!(
+        reloaded.contains("+OK"),
+        "live FS must accept reloadxml, got {reloaded:?}"
+    );
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=dialplan&key_value=default",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "dialplan fetch");
+    assert!(
+        xml.contains("conference") && xml.contains("9105@") && xml.contains("@default"),
+        "dialplan must route to conference ext@domain@profile: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/conferences/{conf_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete conference: {s}"
+    );
+}
+
+/// B-feature voicemail directory join: seed ext `9106` (`live-b.local`
+/// dial-string label, same workaround as ext_B) with the linked-mailbox
+/// params (`voicemail_password` + `voicemail_mail_to` ride the extension
+/// create — PHP upserts `v_voicemails` id=extension, so a separate mailbox
+/// POST would leave a twin row) -> Basic `9106@live-b.local` fetch contains
+/// the user + `vm-password`. Cleanup: DELETE extension + mailbox.
+#[allow(non_snake_case)]
+async fn voicemail_dir_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/extensions",
+        serde_json::json!({
+            "extension": "9106", "password": "1234", "dial_string": LIVE_DOMAIN,
+            "voicemail_password": "vm9106pw",
+            "voicemail_mail_to": "vm9106@live-b.local",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed ext 9106: {b}");
+    let ext_uuid = b["extension_uuid"].as_str().unwrap().to_string();
+
+    let (s, xml) =
+        get_xml_basic("/api/internal/freeswitch/xml?section=directory&key_value=9106@live-b.local")
+            .await;
+    assert_eq!(s, StatusCode::OK, "Basic directory fetch");
+    assert!(
+        xml.contains("<user id=\"9106\""),
+        "directory must contain user 9106: {xml}"
+    );
+    assert!(
+        xml.contains("vm-password") && xml.contains("vm9106pw"),
+        "directory must join the mailbox password: {xml}"
+    );
+
+    // Resolve the linked mailbox uuid (extension create upserted it) for
+    // cleanup — extension DELETE does not cascade to the mailbox.
+    let (s, body) = get_xml_bearer(token, "/api/v1/voicemails").await;
+    assert_eq!(s, StatusCode::OK, "list mailboxes");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let vm_uuid = v["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .find(|m| m.get("voicemail_id").and_then(|i| i.as_str()) == Some("9106"))
+        .and_then(|m| m.get("voicemail_uuid").and_then(|u| u.as_str()))
+        .expect("linked mailbox 9106 must exist")
+        .to_string();
+
+    let s = delete_bearer(token, &format!("/api/v1/extensions/{ext_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete ext 9106: {s}"
+    );
+    let s = delete_bearer(token, &format!("/api/v1/voicemails/{vm_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete mailbox: {s}"
+    );
+}
+
+/// B-feature music on hold: seed a real `live-b.local` domains row, then a
+/// stream under it -> `local_stream.conf` carries
+/// `<directory name="live-b.local/live-b-moh..." uuid="...">`. Cleanup:
+/// the cross-tenant stream row is not API-deletable, so DELETE the domain
+/// row (the `live-b.local` label footprint); the orphaned stream row stays
+/// invisible in this per-process throwaway DB.
+#[allow(non_snake_case)]
+async fn moh_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/domains",
+        serde_json::json!({"domain_name": "live-b.local"}),
+    )
+    .await;
+    let domain_id = if s == StatusCode::CREATED {
+        b["domain_id"].as_str().unwrap().to_string()
+    } else {
+        assert_eq!(s, StatusCode::CONFLICT, "seed domain: {b}");
+        let res = pbx_api::test_app()
+            .oneshot(bearer(
+                Request::get("/api/v1/domains").body(Body::empty()).unwrap(),
+                token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "list domains");
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["data"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .find(|d| d.get("domain_name").and_then(|n| n.as_str()) == Some("live-b.local"))
+            .and_then(|d| d.get("domain_id").and_then(|u| u.as_str()))
+            .expect("live-b.local domain must exist")
+            .to_string()
+    };
+
+    let (s, b) = post_json(
+        token,
+        "/api/v1/music_on_hold",
+        serde_json::json!({"name": "live-b-moh", "domain_uuid": domain_id}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed moh: {b}");
+    let moh_uuid = b["music_on_hold_uuid"].as_str().unwrap().to_string();
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=configuration&key_value=local_stream.conf",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "local_stream.conf fetch");
+    assert!(
+        xml.contains("<directory name=\"live-b.local/live-b-moh") && xml.contains(&moh_uuid),
+        "local_stream.conf must serve the seeded stream: {xml}"
+    );
+
+    let s = delete_bearer(token, &format!("/api/v1/music_on_hold/{moh_uuid}")).await;
+    // Cross-tenant row: the tenant-scoped MOH DELETE/PATCH 404s (no
+    // multi-tenant token yet), and domain delete does not cascade MOH —
+    // so drop the `live-b.local` domain row itself (succeeds; the stream
+    // row is orphaned in this per-process throwaway DB, invisible to
+    // tenant queries and to every other B fn).
+    assert!(
+        s == StatusCode::NOT_FOUND,
+        "cross-tenant moh delete must 404 (cleaned via domain): {s}"
+    );
+    let s = delete_bearer(token, &format!("/api/v1/domains/{domain_id}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete domain: {s}"
+    );
+}
+
+/// B-feature ACLs: seed list `live-b-acl` + allow node `10.99.99.0/24` ->
+/// `acl.conf` carries the list + cidr. Cleanup: DELETE node + list.
+#[allow(non_snake_case)]
+async fn acl_B(token: &str) {
+    let (s, b) = post_json(
+        token,
+        "/api/v1/access_controls",
+        serde_json::json!({"name": "live-b-acl"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed acl: {b}");
+    let acl_uuid = b["access_control_uuid"].as_str().unwrap().to_string();
+
+    let (s, b) = post_json(
+        token,
+        &format!("/api/v1/access_controls/{acl_uuid}/nodes"),
+        serde_json::json!({"node_type": "allow", "node_cidr": "10.99.99.0/24"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "seed acl node: {b}");
+    let node_uuid = b["access_control_node_uuid"].as_str().unwrap().to_string();
+
+    let (s, xml) = get_xml_bearer(
+        token,
+        "/api/internal/freeswitch/xml?section=configuration&key_value=acl.conf",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "acl.conf fetch");
+    assert!(
+        xml.contains("live-b-acl") && xml.contains("10.99.99.0/24"),
+        "acl.conf must serve the seeded list + node: {xml}"
+    );
+
+    let s = delete_bearer(
+        token,
+        &format!("/api/v1/access_controls/{acl_uuid}/nodes/{node_uuid}"),
+    )
+    .await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete acl node: {s}"
+    );
+    let s = delete_bearer(token, &format!("/api/v1/access_controls/{acl_uuid}")).await;
+    assert!(
+        s == StatusCode::NO_CONTENT || s == StatusCode::OK,
+        "delete acl: {s}"
+    );
+}
+
 /// B-core entry: extensions -> dialplan -> sofia/gateway -> vars -> CDR.
 #[tokio::test]
 #[ignore]
@@ -466,4 +870,22 @@ async fn live_B_core() {
     eprintln!("[live_B] vars_B done: {:?}", t0.elapsed());
     cdr_B(&token).await;
     eprintln!("[live_B] cdr_B done (total): {:?}", t0.elapsed());
+}
+
+/// B-features entry: ivr -> ring group -> time condition -> call center ->
+/// conference -> voicemail directory -> MOH -> ACL.
+#[tokio::test]
+#[ignore]
+#[allow(non_snake_case)]
+async fn live_B_features() {
+    let esl = require_live_esl();
+    let token = login_token().await;
+    ivr_B(&token, &esl).await;
+    ring_group_B(&token).await;
+    time_condition_B(&token).await;
+    call_center_B(&token, &esl).await;
+    conference_B(&token, &esl).await;
+    voicemail_dir_B(&token).await;
+    moh_B(&token).await;
+    acl_B(&token).await;
 }
