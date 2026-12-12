@@ -148,11 +148,15 @@ pub async fn mailbox_exists(
 }
 
 /// True when `e` is the M2 unique-backstop firing (concurrent twin insert).
-/// Both Postgres (`duplicate key value violates unique constraint`) and
-/// sqlite (`UNIQUE constraint failed`) surface through these substrings.
+/// Postgres names the index (`… violates unique constraint
+/// "ix_voicemails_domain_voicemail_id"`); sqlite names the table + columns
+/// (`UNIQUE constraint failed: voicemails.domain_id, voicemails.voicemail_id`).
+/// A PK collision (`… voicemails.voicemail_uuid`) matches neither arm, so it
+/// still 500s instead of misreporting as 409.
 pub fn is_unique_violation(e: &sea_orm::DbErr) -> bool {
     let s = e.to_string().to_lowercase();
-    s.contains("unique") || s.contains("duplicate")
+    s.contains("ix_voicemails_domain_voicemail_id")
+        || (s.contains("unique") && s.contains("domain_id") && s.contains("voicemail_id"))
 }
 
 /// Outcome of [`sync_mailbox_id_for_extension_rename`] so the future
@@ -1489,11 +1493,33 @@ pub fn voicemails_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::build_voicemail_directory_xml;
+    use super::{build_voicemail_directory_xml, is_unique_violation};
 
     #[test]
     fn voicemail_xml_carries_mailbox_and_domain() {
         let xml = build_voicemail_directory_xml("1001", "1234", "example.com");
         assert!(xml.contains("1001") && xml.contains("example.com") && xml.contains("1234"));
+    }
+
+    /// A5 hardening: only the M2 backstop shape maps to 409. A PK collision
+    /// (`voicemail_uuid`) must NOT match — it should still 500.
+    #[test]
+    fn unique_violation_matches_backstop_not_pk() {
+        // Postgres names the index.
+        let pg = sea_orm::DbErr::Custom(
+            r#"duplicate key value violates unique constraint "ix_voicemails_domain_voicemail_id""#
+                .to_owned(),
+        );
+        assert!(is_unique_violation(&pg));
+        // Sqlite names the table + columns.
+        let lite = sea_orm::DbErr::Custom(
+            "UNIQUE constraint failed: voicemails.domain_id, voicemails.voicemail_id".to_owned(),
+        );
+        assert!(is_unique_violation(&lite));
+        // PK collision shape must NOT match.
+        let pk = sea_orm::DbErr::Custom(
+            "UNIQUE constraint failed: voicemails.voicemail_uuid".to_owned(),
+        );
+        assert!(!is_unique_violation(&pk));
     }
 }
