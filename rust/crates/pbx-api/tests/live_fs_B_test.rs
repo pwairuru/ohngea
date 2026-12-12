@@ -931,7 +931,7 @@ async fn destination_B(token: &str) {
         )
         .await;
         assert_eq!(s, StatusCode::OK, "dialplan fetch");
-        if xml.contains("^9108$") && xml.contains("transfer") {
+        if xml.contains("^9108$") && xml.contains("transfer\" data=\"9108 XML") {
             found = true;
             break;
         }
