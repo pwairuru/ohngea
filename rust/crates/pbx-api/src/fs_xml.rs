@@ -415,26 +415,35 @@ pub const FRAUD_MAX_CALL_TIMEOUT_SECS: u32 = 60;
 /// `international` (`+`/`00`/`011` prefix), `local` (short on-net
 /// numbers, feature codes and named destinations), `domestic`
 /// (everything else — national long-distance).
+///
+/// Visual separators (`-`, `.`, space, `(`, `)`) and `tel:`/`sip:`/`user/`
+/// prefixes are stripped BEFORE classification so formatted numbers cannot
+/// dodge the gate (`415-555-1212` is domestic, NOT local — Critical 1 fix).
+/// The `+`/`00`/`011` international markers survive stripping.
 pub fn classify_destination(dest: &str) -> &'static str {
     let mut d = dest.trim();
-    for prefix in ["sip:", "user/"] {
+    for prefix in ["sip:", "user/", "tel:"] {
         if let Some(rest) = d.strip_prefix(prefix) {
             d = rest;
         }
     }
     let d = d.split('@').next().unwrap_or("").trim();
-    if d.starts_with('+') {
+    let norm: String = d
+        .chars()
+        .filter(|c| !(matches!(c, '-' | '.' | '(' | ')') || c.is_whitespace()))
+        .collect();
+    if norm.starts_with('+') {
         return "international";
     }
-    let digits: String = d.chars().filter(|c| c.is_ascii_digit()).collect();
-    if (d.starts_with("00") || d.starts_with("011")) && digits.len() > 4 {
+    let digits: String = norm.chars().filter(|c| c.is_ascii_digit()).collect();
+    if (norm.starts_with("00") || norm.starts_with("011")) && digits.len() > 4 {
         return "international";
     }
-    if !d.is_empty() && digits.len() == d.len() && digits.len() <= 7 {
+    if norm.is_empty() || digits.len() != norm.len() {
+        // Feature codes (`*98`), named destinations, SIP URIs: on-net.
         return "local";
     }
-    if d.is_empty() || digits.len() != d.len() {
-        // Feature codes (`*98`), named destinations, SIP URIs: on-net.
+    if digits.len() <= 7 {
         return "local";
     }
     "domestic"
@@ -466,6 +475,22 @@ pub fn effective_call_timeout(policy: &FraudPolicy) -> Option<u32> {
         .map(|n| n.min(FRAUD_MAX_CALL_TIMEOUT_SECS))
 }
 
+/// Toll verdict for one destination: `Some(class)` when an explicit
+/// `toll_allow` exists and the destination's class is outside it,
+/// `None` when permitted OR when no policy is set (fail open).
+pub fn toll_denied(policy: &FraudPolicy, destination: &str) -> Option<&'static str> {
+    let allow = policy
+        .toll_allow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let class = classify_destination(destination);
+    if toll_permits(allow, class) {
+        None
+    } else {
+        Some(class)
+    }
+}
 /// Gate an outbound originate/bridge: toll allowlist first (deterministic
 /// policy violation), then the concurrent-call cap. Fail-open by design —
 /// a deny happens ONLY on an explicit policy violation (toll class absent
@@ -477,16 +502,8 @@ pub fn enforce_fraud_caps(
     destination: &str,
     live_count: usize,
 ) -> Result<(), FraudDeny> {
-    if let Some(allow) = policy
-        .toll_allow
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let class = classify_destination(destination);
-        if !toll_permits(allow, class) {
-            return Err(FraudDeny::Toll { dest_class: class });
-        }
+    if let Some(class) = toll_denied(policy, destination) {
+        return Err(FraudDeny::Toll { dest_class: class });
     }
     if let Some(max) = policy.limit_max.as_deref().and_then(parse_limit_max) {
         if live_count >= max as usize {
@@ -2471,6 +2488,34 @@ mod fraud_caps_tests {
         assert_eq!(
             classify_destination("sip:+442071234567@example.com"),
             "international"
+        );
+    }
+
+    #[test]
+    fn formatted_numbers_classify_by_digits_not_punctuation() {
+        // Critical 1: visual separators must not force "local".
+        assert_eq!(classify_destination("415-555-1212"), "domestic");
+        assert_eq!(classify_destination("(415) 555-1212"), "domestic");
+        assert_eq!(classify_destination("415.555.1212"), "domestic");
+        assert_eq!(classify_destination("1-415-555-1212"), "domestic");
+        assert_eq!(classify_destination("+44 20 7123 4567"), "international");
+        assert_eq!(classify_destination("tel:+14155551212"), "international");
+        assert_eq!(classify_destination("tel:14155551212"), "domestic");
+        assert_eq!(classify_destination("tel:1001"), "local");
+        assert_eq!(classify_destination("00 44 20 7123 4567"), "international");
+        // A toll gate on "local" must now catch formatted toll bypasses.
+        let local_only = policy(Some("local"), None, None, None);
+        assert_eq!(
+            enforce_fraud_caps(&local_only, "415-555-1212", 0),
+            Err(FraudDeny::Toll {
+                dest_class: "domestic"
+            })
+        );
+        assert_eq!(
+            enforce_fraud_caps(&local_only, "tel:+14155551212", 0),
+            Err(FraudDeny::Toll {
+                dest_class: "international"
+            })
         );
     }
 

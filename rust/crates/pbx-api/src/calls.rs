@@ -8,7 +8,10 @@
 //! mock-fallback legs stay visible while FS is up; kill uses
 //! `uuid_kill <fs-uuid>` for real ids and the mock transport for `call-…` ids.
 
-use crate::fs_xml::{effective_call_timeout, enforce_fraud_caps, FraudDeny, FraudPolicy};
+use crate::fs_xml::{
+    effective_call_timeout, enforce_fraud_caps, parse_limit_max, toll_denied, FraudDeny,
+    FraudPolicy,
+};
 use axum::{
     http::StatusCode, response::IntoResponse, routing::post, Extension as AxExtension, Json, Router,
 };
@@ -89,10 +92,24 @@ async fn fraud_policy_for(claims: &pbx_core::auth::Claims, from: &str) -> FraudP
 /// `...@fraud.example.com.evil` leg). Union of live FS channels
 /// and the mock transport, deduped by uuid — the same union [`channels`]
 /// serves. Unknown/blank domain → 0 (fail open).
-/// Pure filter over a snapshot so it is unit-testable; the snapshot comes
-/// from [`domain_channel_snapshot`].
+///
+/// Honest limitation (Important 3): live-FS rows carry bare user parts
+/// (`cid_num`/`destination_number` with NO `@domain` — see
+/// `parse_show_channels_json`), so live legs count toward NO domain and
+/// the cap only sees API-originated (domain-qualified) legs in prod.
+/// Matching them against tenant extension numbers was rejected: the same
+/// extension number exists across tenants, so attribution would be wrong
+/// (false 486s). The fail-open direction is deliberate: never block a
+/// call we cannot attribute. Pure filter over a snapshot so it is
+/// unit-testable; the snapshot comes from [`domain_channel_snapshot`].
 fn leg_belongs_to_domain(leg: &str, needle: &str) -> bool {
-    let mut rest = leg;
+    // DNS names are case-insensitive: compare lowercase so
+    // `user@EXAMPLE.com` still counts (only ever widens toward the
+    // correct domain — never toward a sibling, the suffix check holds).
+    let leg = leg.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut rest = leg.as_str();
+    let needle = needle.as_str();
     while let Some(i) = rest.find(needle) {
         let after = &rest[i + needle.len()..];
         if after.is_empty()
@@ -139,6 +156,29 @@ fn fraud_deny_status(deny: &FraudDeny) -> StatusCode {
     }
 }
 
+/// Pure plan for [`originate_with_timeout`]: the ESL `originate` command
+/// plus the qualified fallback legs. Split out so the timeout-var wiring
+/// (`{originate_timeout,leg_timeout}`) is unit-testable without ESL.
+fn originate_timeout_plan(
+    from: &str,
+    to: &str,
+    domain: Option<&str>,
+    timeout: u32,
+) -> (String, String, String) {
+    let d = domain.map(str::trim).filter(|s| !s.is_empty());
+    let qualify = |leg: &str| match d {
+        Some(dom) if !leg.contains('@') => format!("{leg}@{dom}"),
+        _ => leg.to_owned(),
+    };
+    let cmd = format!(
+        "originate {{originate_timeout={timeout},leg_timeout={timeout}}}user/{f} &bridge(user/{t})",
+        f = qualify(from),
+        t = qualify(to),
+    );
+    let fallback = (qualify(from), qualify(to));
+    (cmd, fallback.0, fallback.1)
+}
+
 /// Originate with an explicit per-leg timeout (only used when the caller's
 /// extension sets `call_timeout`): mirrors
 /// [`pbx_fs::esl::originate_command`] with `{originate_timeout,leg_timeout}`
@@ -151,16 +191,7 @@ fn originate_with_timeout(
     domain: Option<&str>,
     timeout: u32,
 ) -> String {
-    let d = domain.map(str::trim).filter(|s| !s.is_empty());
-    let qualify = |leg: &str| match d {
-        Some(dom) if !leg.contains('@') => format!("{leg}@{dom}"),
-        _ => leg.to_owned(),
-    };
-    let cmd = format!(
-        "originate {{originate_timeout={timeout},leg_timeout={timeout}}}user/{f} &bridge(user/{t})",
-        f = qualify(from),
-        t = qualify(to),
-    );
+    let (cmd, qfrom, qto) = originate_timeout_plan(from, to, domain, timeout);
     if let Some(resp) = esl.try_api(&cmd) {
         if resp.contains("+OK") {
             if let Some(uuid) = pbx_fs::esl::parse_originate_uuid(&resp) {
@@ -169,7 +200,7 @@ fn originate_with_timeout(
             return format!("real-{from}-{to}");
         }
     }
-    pbx_fs::esl::mock_originate(&qualify(from), &qualify(to))
+    pbx_fs::esl::mock_originate(&qfrom, &qto)
 }
 
 #[tracing::instrument(skip(payload))]
@@ -189,12 +220,14 @@ async fn originate(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Tenant name is resolved unconditionally now: the cap counts usage in
+    // BOTH the effective domain and the caller-tenant domain (max), so a
+    // foreign `domain` param cannot dodge the caller's own cap.
+    let tenant_name = tenant_domain_name(&claims).await;
+    let tenant_name = (!tenant_name.trim().is_empty()).then_some(tenant_name);
     let domain = match explicit {
         Some(d) => Some(d.to_owned()),
-        None => {
-            let name = tenant_domain_name(&claims).await;
-            (!name.trim().is_empty()).then_some(name)
-        }
+        None => tenant_name.clone(),
     };
     // T-fraud: gate the bridge on the caller's per-domain policy before
     // emitting anything. No policy rows → `enforce_fraud_caps` is `Ok` and
@@ -202,10 +235,29 @@ async fn originate(
     let from_trim = payload.from.trim();
     let mut to_eff = payload.to.trim().to_owned();
     let policy = fraud_policy_for(&claims, from_trim).await;
-    let live = match domain.as_deref() {
-        Some(d) => {
+    // Snapshot only when a cap is actually configured (no `limit_max` → no
+    // ESL `show channels` call, no behavior change, no wasted round-trip).
+    let live = match policy.limit_max.as_deref().and_then(parse_limit_max) {
+        Some(_) => {
             let snap = domain_channel_snapshot();
-            count_domain_channels(&snap, d)
+            // Live-FS rows without `@domain` attribute to nothing (fail
+            // open); surfaced at debug so the boundary stays observable.
+            tracing::debug!(
+                live_total = snap.len(),
+                "fraud channel snapshot (bare live legs count toward no domain)"
+            );
+            let mut live = 0;
+            if let Some(d) = domain.as_deref() {
+                live = live.max(count_domain_channels(&snap, d));
+            }
+            // Critical 2: the caller's own domain always counts, even when
+            // the `domain` param names somewhere else.
+            if let Some(t) = tenant_name.as_deref() {
+                if domain.as_deref() != Some(t) {
+                    live = live.max(count_domain_channels(&snap, t));
+                }
+            }
+            live
         }
         None => 0,
     };
@@ -230,6 +282,27 @@ async fn originate(
         }
         Err(FraudDeny::Concurrent { route_to }) => match route_to {
             Some(dest) => {
+                // The reroute target is itself a destination: re-check the
+                // toll gate so an over-limit call cannot land somewhere the
+                // caller may not dial.
+                if let Some(re_class) = toll_denied(&policy, &dest) {
+                    tracing::warn!(
+                        method = "POST",
+                        path = "/api/v1/calls/originate",
+                        status = 403,
+                        from = from_trim,
+                        to = to_eff.as_str(),
+                        limit_destination = dest.as_str(),
+                        dest_class = re_class,
+                        "fraud denied: limit_destination fails toll allowlist"
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(
+                            serde_json::json!({"detail": format!("toll denied: {re_class} destinations not permitted")}),
+                        ),
+                    );
+                }
                 tracing::warn!(
                     method = "POST",
                     path = "/api/v1/calls/originate",
@@ -269,7 +342,14 @@ async fn originate(
         }
         None => client().originate_with_domain(from_trim, to_eff.trim(), domain.as_deref()),
     };
-    let mut body = serde_json::json!({"call_id": call_id, "from": payload.from, "to": to_eff});
+    // Raw `to` echoes byte-identical when nothing rerouted; only a
+    // `limit_destination` reroute rewrites it (flagged explicitly).
+    let to_out = if rerouted {
+        to_eff.clone()
+    } else {
+        payload.to.clone()
+    };
+    let mut body = serde_json::json!({"call_id": call_id, "from": payload.from, "to": to_out});
     if rerouted {
         body["via_limit_destination"] = serde_json::json!(true);
     }
@@ -319,10 +399,14 @@ pub fn calls_router() -> Router {
         .layer(axum::middleware::from_fn(crate::require_tenant))
 }
 
-/// T-fraud pure-function tests: per-domain channel counting and
-/// deny→status mapping (the 486 path shape). DB/ESL-touching helpers
-/// (`fraud_policy_for`, `domain_channel_snapshot`, the `originate`
-/// handler itself) are covered by `tests/fraud_caps_test.rs`.
+/// T-fraud tests (all in-file): per-domain channel counting (incl. the
+/// Important-3 live-leg boundary and case-insensitivity), deny→status
+/// mapping, timeout-var wire plan, and direct-`originate` handler tests
+/// (Critical-2 foreign-domain bypass, reroute toll re-check).
+/// Handler tests call `originate` directly with hand-built claims (no
+/// router/auth middleware, like `fs_xml`'s A3 tests); each mints a fresh
+/// tenant UUID + extension numbers so the shared mock table and sqlite
+/// file never leak counts across tests.
 #[cfg(test)]
 mod calls_fraud_tests {
     use super::*;
@@ -373,6 +457,60 @@ mod calls_fraud_tests {
     }
 
     #[test]
+    fn live_style_legs_are_unattributable_by_design() {
+        // Important 3 boundary: bare live-FS legs (no `@domain`, as
+        // `parse_show_channels_json` yields) MUST count toward no domain.
+        // They never 486 anyone (fail open); only domain-qualified legs
+        // (API-originated) feed the cap.
+        let live_style = vec![
+            chan("l1", "1001", "1002"),
+            chan("l2", "14155551212", "bridge:15551234567"),
+            chan("l3", "user/1001", "user/1002"),
+        ];
+        assert_eq!(count_domain_channels(&live_style, "tenant-abc"), 0);
+        assert_eq!(count_domain_channels(&live_style, ""), 0);
+    }
+
+    #[test]
+    fn domain_suffix_match_is_case_insensitive() {
+        // DNS names are case-insensitive: mixed-case legs still count.
+        let snap = vec![chan(
+            "u",
+            "7401@FRAUD.Example.COM",
+            "bridge:7402@fraud.example.com",
+        )];
+        assert_eq!(count_domain_channels(&snap, "fraud.example.com"), 1);
+        assert_eq!(count_domain_channels(&snap, "FRAUD.EXAMPLE.COM"), 1);
+        // Suffix guard still holds regardless of case.
+        assert_eq!(count_domain_channels(&snap, "raud.example.com"), 0);
+    }
+
+    #[test]
+    fn timeout_plan_threads_clamped_vars() {
+        // Wire-test for the timeout vars without touching ESL.
+        let (cmd, qf, qt) = originate_timeout_plan("1001", "1002", Some("example.com"), 30);
+        assert_eq!(
+            cmd,
+            "originate {originate_timeout=30,leg_timeout=30}user/1001@example.com &bridge(user/1002@example.com)"
+        );
+        assert_eq!(qf, "1001@example.com");
+        assert_eq!(qt, "1002@example.com");
+        // Pre-qualified legs pass through untouched.
+        let (cmd, _, _) =
+            originate_timeout_plan("1001@a.com", "1002@b.com", Some("example.com"), 60);
+        assert_eq!(
+            cmd,
+            "originate {originate_timeout=60,leg_timeout=60}user/1001@a.com &bridge(user/1002@b.com)"
+        );
+        // No domain → legacy bare legs with vars still threaded.
+        let (cmd, _, _) = originate_timeout_plan("1001", "1002", None, 5);
+        assert_eq!(
+            cmd,
+            "originate {originate_timeout=5,leg_timeout=5}user/1001 &bridge(user/1002)"
+        );
+    }
+
+    #[test]
     fn deny_maps_to_expected_status() {
         assert_eq!(
             fraud_deny_status(&FraudDeny::Toll {
@@ -389,5 +527,185 @@ mod calls_fraud_tests {
             fraud_deny_status(&FraudDeny::Concurrent { route_to: None }).as_u16(),
             486
         );
+    }
+
+    // ---- Direct-handler tests (DB-backed, mock transport) ----
+
+    fn fix_claims() -> pbx_core::auth::Claims {
+        pbx_core::auth::Claims {
+            sub: "fraud-fix-test".to_owned(),
+            // Fresh tenant per test: isolates sqlite rows AND mock legs
+            // (legs carry the tenant domain name).
+            domain_id: uuid::Uuid::now_v7().to_string(),
+            username: "fraud-fix".to_owned(),
+            permissions: vec!["*".to_owned()],
+            exp: 9_999_999_999,
+            iat: 1_700_000_000,
+            jti: None,
+            aud: pbx_core::auth::ACCESS_AUD.to_owned(),
+        }
+    }
+
+    async fn seed_extension(
+        claims: &pbx_core::auth::Claims,
+        ext: &str,
+        limit_max: Option<&str>,
+        toll_allow: Option<&str>,
+        limit_destination: Option<&str>,
+    ) {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let db = crate::routing_db::conn().await;
+        let now = chrono::Utc::now();
+        // Parent `domains` row first (FK target; Task-2 write-path rule).
+        let did = crate::routing_db::domain(claims);
+        if pbx_db::entities::domains::Entity::find_by_id(did)
+            .one(db)
+            .await
+            .unwrap_or(None)
+            .is_none()
+        {
+            pbx_db::entities::domains::ActiveModel {
+                domain_id: Set(did),
+                domain_name: Set(crate::routing_db::tenant_display_name(claims)),
+                enabled: Set(true),
+                description: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(db)
+            .await
+            .expect("seed fraud domain");
+        }
+        pbx_db::entities::extensions::ActiveModel {
+            extension_uuid: Set(uuid::Uuid::now_v7()),
+            domain_id: Set(crate::routing_db::domain(claims)),
+            extension: Set(ext.to_owned()),
+            password: Set(Some("1234".to_owned())),
+            effective_caller_id_name: Set(ext.to_owned()),
+            directory_visible: Set(false),
+            directory_exten_visible: Set(false),
+            call_screen_enabled: Set(false),
+            force_ping: Set(false),
+            do_not_disturb: Set(false),
+            follow_me_enabled: Set(false),
+            enabled: Set(true),
+            limit_max: Set(limit_max.map(str::to_owned)),
+            toll_allow: Set(toll_allow.map(str::to_owned)),
+            limit_destination: Set(limit_destination.map(str::to_owned)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed fraud extension");
+    }
+
+    async fn delete_extension(claims: &pbx_core::auth::Claims, ext: &str) {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let db = crate::routing_db::conn().await;
+        let _ = pbx_db::entities::extensions::Entity::delete_many()
+            .filter(
+                pbx_db::entities::extensions::Column::DomainId
+                    .eq(crate::routing_db::domain(claims)),
+            )
+            .filter(pbx_db::entities::extensions::Column::Extension.eq(ext.to_owned()))
+            .exec(db)
+            .await;
+    }
+
+    async fn call_originate(
+        claims: &pbx_core::auth::Claims,
+        from: &str,
+        to: &str,
+        domain: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = originate(
+            axum::Extension(claims.clone()),
+            Json(OriginateReq {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                domain: domain.map(str::to_owned),
+            }),
+        )
+        .await
+        .into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Critical 2: a foreign `domain` param must not dodge the caller's own
+    /// cap — the tenant-domain usage counts via max(tenant, explicit).
+    #[tokio::test]
+    async fn foreign_domain_param_still_trips_own_cap() {
+        let claims = fix_claims();
+        seed_extension(&claims, "7511", Some("1"), None, None).await;
+        let tenant = tenant_domain_name(&claims).await;
+        // One live leg in the TENANT domain (API-originated, qualified).
+        let planted =
+            pbx_fs::esl::mock_originate(&format!("7511@{tenant}"), &format!("7512@{tenant}"));
+
+        // Attacker names an empty-usage domain: own cap must still trip.
+        let (s, b) = call_originate(&claims, "7511", "7513", Some("foreign.example.com")).await;
+        assert_eq!(s.as_u16(), 486, "foreign domain must not dodge cap: {b}");
+        assert_eq!(
+            b.get("sip_cause").and_then(|c| c.as_u64()),
+            Some(486),
+            "sip_cause: {b}"
+        );
+
+        // Tenant domain itself is capped too (max is symmetric).
+        let (s, _) = call_originate(&claims, "7511", "7513", None).await;
+        assert_eq!(s.as_u16(), 486, "tenant domain capped");
+
+        pbx_fs::esl::mock_kill(&planted);
+        // Slot freed → routes again (cap is live-count, not latch).
+        let (s, b) = call_originate(&claims, "7511", "7513", Some("foreign.example.com")).await;
+        assert_eq!(s, StatusCode::CREATED, "refill after kill: {b}");
+        let cid = b
+            .get("call_id")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_owned();
+        pbx_fs::esl::mock_kill(&cid);
+        delete_extension(&claims, "7511").await;
+    }
+
+    /// Reroute targets re-check toll: an over-limit call must not land
+    /// somewhere the caller may not dial.
+    #[tokio::test]
+    async fn reroute_target_must_pass_toll() {
+        let claims = fix_claims();
+        seed_extension(
+            &claims,
+            "7521",
+            Some("1"),
+            Some("local"),
+            Some("+442071234567"),
+        )
+        .await;
+        let tenant = tenant_domain_name(&claims).await;
+        let planted =
+            pbx_fs::esl::mock_originate(&format!("7521@{tenant}"), &format!("7522@{tenant}"));
+
+        // Over cap → reroute target is international, caller is local-only.
+        let (s, b) = call_originate(&claims, "7521", "7523", None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "reroute must re-check toll: {b}");
+        assert!(
+            b.get("detail")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .contains("toll denied"),
+            "toll detail: {b}"
+        );
+
+        pbx_fs::esl::mock_kill(&planted);
+        delete_extension(&claims, "7521").await;
     }
 }
