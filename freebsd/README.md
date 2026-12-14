@@ -12,7 +12,7 @@ freebsd/
     pkg-descr / pkg-message / pkg-plist
     files/
       ohngea.in             # rc.d ohngea — single service, runs /usr/local/bin/ongeapbx-api
-      ohngea-init.in        # rc.d ohngea_init — first-boot init (DB, env, bootstrap, nginx/FS)
+      ohngea_init.in        # rc.d ohngea_init — first-boot init (DB, env, bootstrap, nginx/FS)
       ohngea-setup          # helper /usr/local/bin/ohngea-setup (init/migrate/check)
       ohngea-url            # helper /usr/local/bin/ohngea-url (prints http://<ip>/)
       ohngea.env.sample     # 12-factor env: DATABASE_URL postgresql:// only, JWT_SECRET gate

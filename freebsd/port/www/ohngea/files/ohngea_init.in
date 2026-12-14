@@ -170,16 +170,120 @@ ohngea_init_start() {
     fi
 
     # 5) freeswitch: live CDR stays (mod_xml_cdr POSTs to the API); static
-    # directory/dialplan/sofia come from ohngea-fs-sync — stock FreeBSD
-    # net/freeswitch has no mod_xml_curl, so there is no xml_curl overlay.
-    # event_socket: stock vanilla already answers 127.0.0.1:8021 with
-    # password ClueCon (what the API dials via FS_ESL_HOST/PORT) — no
-    # overlay, so ESL originate/channels/reload works unmodified.
+    # directory/dialplan come from ohngea-fs-sync (sofia.conf stays stock —
+    # stock FreeBSD net/freeswitch has no mod_xml_curl, so there is no
+    # xml_curl overlay).
+    # event_socket: vanilla binds "::" (IPv6-only in practice) while
+    # fs_cli(1) and the API ESL client dial 127.0.0.1:8021 — pin
+    # localhost below unless the admin already customized the bind.
+    # Live config tree: the stock pkg ships configs ONLY under
+    # /usr/local/share/examples/freeswitch (nothing live under
+    # /usr/local/etc/freeswitch). Populate once from vanilla when the
+    # tree is absent (fresh ISO/pkg installs boot with zero FS config).
+    if [ ! -f /usr/local/etc/freeswitch/freeswitch.xml ]; then
+        if [ -d /usr/local/share/examples/freeswitch/vanilla ]; then
+            echo "Populating freeswitch live config from vanilla examples..."
+            mkdir -p /usr/local/etc/freeswitch
+            cp -R /usr/local/share/examples/freeswitch/vanilla/. /usr/local/etc/freeswitch/
+            chown -R freeswitch:freeswitch /usr/local/etc/freeswitch 2>/dev/null || true
+        else
+            echo "ohngea_init: WARNING: no vanilla examples tree, FS config left empty" >&2
+        fi
+    fi
+    # No-IPv6 lab: the vanilla *-ipv6 profiles bind fe80::/64 link-local
+    # and wedge mod_sofia's loader (3×5s UA retries, then the whole
+    # module fails — no internal/5060 at all). The lab is IPv4-only,
+    # so disable them right after populating.
+    for _ipv6 in /usr/local/etc/freeswitch/sip_profiles/*ipv6*.xml; do
+        if [ -f "${_ipv6}" ]; then
+            mv "${_ipv6}" "${_ipv6}.disabled" 2>/dev/null || true
+            echo "Disabled IPv6-only profile $(basename "${_ipv6}")"
+        fi
+    done
+    # Deterministic SIP/RTP addrs: vanilla resolves external_sip_ip /
+    # external_rtp_ip via Internet STUN (stun.freeswitch.org) — flaky
+    # here (timeout → empty ext-sip-ip → "Invalid ext-sip-ip" kills the
+    # whole mod_sofia load, no 5060/5080 at all). Pin both to the LAN IP
+    # (same source as the ready-URL IP below) while STUN lines remain.
+    if grep -q "stun:" /usr/local/etc/freeswitch/vars.xml 2>/dev/null; then
+        _lan_ip=$(ifconfig em0 2>&1 | grep "inet " | awk '{print $2}' | head -1)
+        if [ -z "${_lan_ip}" ]; then
+            _lan_ip=$(ifconfig 2>&1 | grep "inet " | grep -v "127.0.0.1" | awk '{print $2}' | head -1)
+        fi
+        if [ -n "${_lan_ip}" ]; then
+            sed -i '' "s|stun-set\" data=\"external_rtp_ip=stun:[^\"]*\"|set\" data=\"external_rtp_ip=${_lan_ip}\"|" /usr/local/etc/freeswitch/vars.xml 2>/dev/null || sed -i "s|stun-set\" data=\"external_rtp_ip=stun:[^\"]*\"|set\" data=\"external_rtp_ip=${_lan_ip}\"|" /usr/local/etc/freeswitch/vars.xml
+            sed -i '' "s|stun-set\" data=\"external_sip_ip=stun:[^\"]*\"|set\" data=\"external_sip_ip=${_lan_ip}\"|" /usr/local/etc/freeswitch/vars.xml 2>/dev/null || sed -i "s|stun-set\" data=\"external_sip_ip=stun:[^\"]*\"|set\" data=\"external_sip_ip=${_lan_ip}\"|" /usr/local/etc/freeswitch/vars.xml
+            echo "Pinned external SIP/RTP IP to ${_lan_ip} (was STUN)"
+        fi
+    fi
+    # TLS: the vanilla internal profile refuses to start without wss.pem
+    # ("Bad WSS.PEM certificate", no internal/5060). Generate a static
+    # self-signed cert directly with openssl(1) (base system — always
+    # present): the gentls_cert path HANGS here (killed in lab), so it is
+    # never used.
+    if [ ! -f /usr/local/etc/freeswitch/tls/wss.pem ]; then
+        echo "Generating freeswitch TLS cert (openssl self-signed)..."
+        mkdir -p /usr/local/etc/freeswitch/tls
+        openssl req -x509 -newkey rsa:2048 \
+            -keyout /usr/local/etc/freeswitch/tls/agent.pem \
+            -out /usr/local/etc/freeswitch/tls/wss.pem \
+            -days 8250 -nodes -subj "/CN=freeswitch.local" 2>&1 | tail -5 || \
+            echo "ohngea_init: WARNING: openssl self-signed cert failed, internal TLS profile may not start" >&2
+        chown freeswitch:freeswitch /usr/local/etc/freeswitch/tls/*.pem 2>/dev/null || true
+    fi
     if [ -f %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample ]; then
         if [ ! -f /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml ]; then
             mkdir -p /usr/local/etc/freeswitch/autoload_configs
             cp %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml
             echo "Installed freeswitch xml_cdr.conf.xml"
+        fi
+    fi
+    # xml_cdr credential render: the sample ships `freeswitch:ClueCon`
+    # userinfo but FS_XML_PASSWORD rotates on first boot — rewrite the
+    # installed url userinfo from the env file on EVERY run (idempotent:
+    # same result on rerun). Passwords are hex ([0-9a-f]), so the `|`
+    # delimiter and `&`-free replacement stay sed-safe.
+    if [ -f /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml ]; then
+        _cdr_user=$(sed -n 's/^FS_XML_USER=//p' "${ohngea_env_file}" 2>/dev/null | tail -1 | sed -e 's/^"//' -e 's/"$//')
+        _cdr_pass=$(sed -n 's/^FS_XML_PASSWORD=//p' "${ohngea_env_file}" 2>/dev/null | tail -1 | sed -e 's/^"//' -e 's/"$//')
+        if [ -n "${_cdr_user}" ] && [ -n "${_cdr_pass}" ]; then
+            sed -i '' 's|http://[^@]*@|http://'"${_cdr_user}:${_cdr_pass}"'@|' /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml 2>/dev/null || sed -i 's|http://[^@]*@|http://'"${_cdr_user}:${_cdr_pass}"'@|' /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml
+            echo "Rendered xml_cdr url credentials from ${ohngea_env_file}"
+        else
+            echo "ohngea_init: WARNING: FS_XML_USER/FS_XML_PASSWORD unset in ${ohngea_env_file}, xml_cdr url left as-is" >&2
+        fi
+    fi
+    # event_socket localhost pin (see comment above): replace the bind
+    # only when it is not already 127.0.0.1, so admin edits are kept.
+    if [ -f /usr/local/etc/freeswitch/autoload_configs/event_socket.conf.xml ]; then
+        if ! grep -q 'name="listen-ip" value="127.0.0.1"' /usr/local/etc/freeswitch/autoload_configs/event_socket.conf.xml 2>/dev/null; then
+            if grep -q 'name="listen-ip"' /usr/local/etc/freeswitch/autoload_configs/event_socket.conf.xml 2>/dev/null; then
+                sed -i '' 's|name="listen-ip" value="[^"]*"|name="listen-ip" value="127.0.0.1"|' /usr/local/etc/freeswitch/autoload_configs/event_socket.conf.xml 2>/dev/null || sed -i 's|name="listen-ip" value="[^"]*"|name="listen-ip" value="127.0.0.1"|' /usr/local/etc/freeswitch/autoload_configs/event_socket.conf.xml
+                echo "Pinned event_socket listen-ip to 127.0.0.1"
+            fi
+        fi
+    fi
+    # Realm pins: stock internal.xml registers against $${domain} /
+    # auto_from, which never matches the bootstrapped domain (lab:
+    # REGISTER 403 until pinned). Pin once, only while the stock
+    # placeholders are still present — admin-customized values are kept.
+    if [ -f /usr/local/etc/freeswitch/sip_profiles/internal.xml ]; then
+        if grep -q 'name="force-register-domain" value="$${domain}"' /usr/local/etc/freeswitch/sip_profiles/internal.xml 2>/dev/null; then
+            sed -i '' 's|name="force-register-domain" value="\$\${domain}"|name="force-register-domain" value="'"${ohngea_init_domain}"'"|' /usr/local/etc/freeswitch/sip_profiles/internal.xml 2>/dev/null || sed -i 's|name="force-register-domain" value="\$\${domain}"|name="force-register-domain" value="'"${ohngea_init_domain}"'"|' /usr/local/etc/freeswitch/sip_profiles/internal.xml
+            echo "Pinned force-register-domain to ${ohngea_init_domain}"
+        fi
+        if grep -q 'name="challenge-realm" value="auto_from"' /usr/local/etc/freeswitch/sip_profiles/internal.xml 2>/dev/null; then
+            sed -i '' 's|name="challenge-realm" value="auto_from"|name="challenge-realm" value="'"${ohngea_init_domain}"'"|' /usr/local/etc/freeswitch/sip_profiles/internal.xml 2>/dev/null || sed -i 's|name="challenge-realm" value="auto_from"|name="challenge-realm" value="'"${ohngea_init_domain}"'"|' /usr/local/etc/freeswitch/sip_profiles/internal.xml
+            echo "Pinned challenge-realm to ${ohngea_init_domain}"
+        fi
+    fi
+    # mod_xml_cdr ships commented out in stock modules.conf.xml (lab: zero
+    # CDRs until manually loaded). Uncomment once so it loads on every FS
+    # start; only the commented form is touched (an admin unload stays).
+    if [ -f /usr/local/etc/freeswitch/autoload_configs/modules.conf.xml ]; then
+        if grep -q '<!-- *<load module="mod_xml_cdr"/>' /usr/local/etc/freeswitch/autoload_configs/modules.conf.xml 2>/dev/null; then
+            sed -i '' 's|<!-- *<load module="mod_xml_cdr"/> *-->|<load module="mod_xml_cdr"/>|' /usr/local/etc/freeswitch/autoload_configs/modules.conf.xml 2>/dev/null || sed -i 's|<!-- *<load module="mod_xml_cdr"/> *-->|<load module="mod_xml_cdr"/>|' /usr/local/etc/freeswitch/autoload_configs/modules.conf.xml
+            echo "Enabled mod_xml_cdr in modules.conf.xml"
         fi
     fi
     # Static config render (API is up: step 3 migrated/booted it, step 4
@@ -223,7 +327,15 @@ ohngea_init_start() {
     for _svc in postgresql nginx freeswitch ohngea; do
         sysrc "${_svc}_enable=YES" 2>&1 | head -2
     done
-    service freeswitch start 2>&1 | tail -10 || true
+    # restart (not start): a rerun must pick up fresh renders/pins even
+    # when FS is already up from a previous partial run.
+    service freeswitch restart 2>&1 | tail -10 || service freeswitch start 2>&1 | tail -10 || true
+    # mod_xml_cdr live-load for an already-running FS: the modules.conf.xml
+    # uncomment above only takes effect on (re)start, so best-effort load
+    # it now (event_socket may not be up yet — warn, never fail).
+    if command -v fs_cli >/dev/null 2>&1; then
+        fs_cli -x "load mod_xml_cdr" 2>&1 | tail -3 || echo "ohngea_init: WARNING: fs_cli load mod_xml_cdr failed (FS still starting?) — loads on next FS start via modules.conf.xml" >&2
+    fi
     service nginx start 2>&1 | tail -10 || service nginx restart 2>&1 | tail -10 || true
 
     # 8) display URL + write url.txt / motd.ohngea / sentinel.

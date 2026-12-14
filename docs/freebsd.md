@@ -68,7 +68,7 @@ chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
 # To apply pending migrations, restart: service ohngea restart
 
 # 5) freeswitch — static config (no mod_xml_curl on FreeBSD)
-# Render directory/dialplan/sofia from the API, then start FS:
+# Render directory/dialplan from the API (sofia.conf stays stock), then start FS:
 ohngea-fs-sync
 # (re-run after any API data change, then fs_cli -x reloadxml)
 # live CDR stays: mod_xml_cdr POSTs to the API (installed by ohngea_init)
@@ -234,6 +234,6 @@ Local staging without poudriere:
 - `ohngea` exits 1 at startup: `JWT_SECRET` gate — empty, `test-secret`, or `dev-secret-change` refused. Set `JWT_SECRET=$(openssl rand -hex 32)` in `ohngea.env` (fresh installs get this via `ohngea_init`)
 - `freeswitch` not starting: run `ohngea-fs-sync` (needs API on
   `127.0.0.1:8000`), check `service ohngea status`, then
-  `service freeswitch start`. Directory/dialplan/sofia are static files
-  (no mod_xml_curl on FreeBSD); CDR (mod_xml_cdr) and ESL stay live.
+  `service freeswitch start`. Directory/dialplan are static files
+  (no mod_xml_curl on FreeBSD; sofia.conf stays stock); CDR (mod_xml_cdr) and ESL stay live.
 - `ohngea` fails: `service ohngea status` ; `cat /var/log/ohngea/ongeapbx-api.log` (or stdout when `LOG_FILE` unset)

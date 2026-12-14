@@ -26,7 +26,7 @@
 #   FS_SYNC_DOMAIN   tenant domain rendered into directory/dialplan static
 #                    files (default pbx.local). Static render is
 #                    single-domain: multi-tenant hosts re-run per domain
-#                    with FS_SYNC_DOMAIN set (same three targets overwritten
+#                    with FS_SYNC_DOMAIN set (same two targets overwritten
 #                    per run — last domain wins; one FS instance serves one
 #                    static domain document).
 #   FS_DIR           FreeSWITCH conf dir (default /usr/local/etc/freeswitch)
@@ -59,20 +59,34 @@ fi
 
 BASE="${OHNGEA_API}/api/internal/freeswitch/xml"
 
-# fetch_one <url> <dest>: GET with Basic auth, atomic write, validate XML.
+# fetch_one <url> <dest> <marker>: GET with Basic auth, unwrap to an
+# <include>-rooted static file, atomic install, validate.
 # Returns 0 on success, 1 on failure (dest left untouched).
+#
+# Unwrap (lab-proven): the API renders full
+# `<document type="freeswitch/xml"><section>…` envelopes, but static FS
+# files must be `<include>`-rooted (a full document in
+# directory/default.xml never resolves users). The envelope is stripped
+# to the inner payload and wrapped fresh in `<include>`, unless the body
+# already carries `<include>`. Validation: the installed file must
+# contain <marker> (`<domain ` for directory, `<context ` for dialplan —
+# present even for empty tenants, so a valid-but-empty render still
+# installs); anything else refuses and keeps the previous file.
+#
+# NOTE: FreeBSD fetch(1) has NO --http-user/--http-password flags (GNU
+#-ism) — credentials go in the URL userinfo instead. curl(1) is
+# preferred when present since -u handles arbitrary secrets; the fetch
+# fallback embeds userinfo (generated passwords are hex, URL-safe).
 fetch_one() {
-    _url="$1"; _dest="$2"; _tmp="${_dest}.tmp.$$"
-    if command -v fetch >/dev/null 2>&1; then
-        fetch -q -o "${_tmp}" \
-            --http-user="${FS_XML_USER}" \
-            --http-password="${FS_XML_PASSWORD}" \
-            "${_url}" 2>/dev/null
-    elif command -v curl >/dev/null 2>&1; then
+    _url="$1"; _dest="$2"; _marker="$3"; _tmp="${_dest}.tmp.$$"
+    if command -v curl >/dev/null 2>&1; then
         curl -sS --fail -u "${FS_XML_USER}:${FS_XML_PASSWORD}" \
             -o "${_tmp}" "${_url}" 2>/dev/null
+    elif command -v fetch >/dev/null 2>&1; then
+        _furl=$(printf '%s' "${_url}" | sed "s|://|://${FS_XML_USER}:${FS_XML_PASSWORD}@|")
+        fetch -q -o "${_tmp}" "${_furl}" 2>/dev/null
     else
-        echo "ohngea-fs-sync: ERROR: need fetch(1) or curl(1)" >&2
+        echo "ohngea-fs-sync: ERROR: need curl(1) or fetch(1)" >&2
         return 1
     fi
     if [ ! -s "${_tmp}" ]; then
@@ -80,25 +94,48 @@ fetch_one() {
         rm -f "${_tmp}"
         return 1
     fi
-    # Sanity: an FS XML document or a configuration shell — never an
-    # error page or JSON deny.
-    if ! grep -q -e 'type="freeswitch/xml"' -e '<configuration ' "${_tmp}" 2>/dev/null; then
+    # Sanity: an FS XML document — never an error page or JSON deny.
+    if ! grep -q 'type="freeswitch/xml"' "${_tmp}" 2>/dev/null; then
         echo "ohngea-fs-sync: ERROR: unexpected content for ${_dest} (first line: $(head -1 "${_tmp}"))" >&2
         rm -f "${_tmp}"
         return 1
     fi
+    _out="${_tmp}.include"
+    if grep -q '<include[ >]' "${_tmp}" 2>/dev/null; then
+        cp "${_tmp}" "${_out}"
+    else
+        {
+            echo '<include>'
+            sed -e '/<?xml /d' -e '/<document[ >]/d' -e '/<\/document>/d' \
+                -e '/<section[^>]*>/d' -e '/<\/section>/d' "${_tmp}"
+            echo '</include>'
+        } > "${_out}"
+    fi
+    rm -f "${_tmp}"
+    if ! grep -q "${_marker}" "${_out}" 2>/dev/null; then
+        echo "ohngea-fs-sync: ERROR: rendered ${_dest} lacks expected marker '${_marker}' — keeping previous file" >&2
+        rm -f "${_out}"
+        return 1
+    fi
     mkdir -p "$(dirname "${_dest}")"
-    mv "${_tmp}" "${_dest}"
+    mv "${_out}" "${_dest}"
     echo "ohngea-fs-sync: wrote ${_dest}"
 }
 
 FAIL=0
 fetch_one "${BASE}?section=directory&key_value=${FS_SYNC_DOMAIN}" \
-    "${FS_DIR}/directory/default.xml" || FAIL=1
-fetch_one "${BASE}?section=dialplan&key_value=default&context=default" \
-    "${FS_DIR}/dialplan/default.xml" || FAIL=1
-fetch_one "${BASE}?section=configuration&key_value=sofia.conf" \
-    "${FS_DIR}/autoload_configs/sofia.conf.xml" || FAIL=1
+    "${FS_DIR}/directory/default.xml" '<domain ' || FAIL=1
+# Lab-proven dialplan hunt: tenant domain as key_value, public context.
+# Single-domain static render — multi-tenant hosts re-run per domain with
+# FS_SYNC_DOMAIN set (same two targets overwritten per run — last domain
+# wins; one FS instance serves one static domain document).
+fetch_one "${BASE}?section=dialplan&key_value=${FS_SYNC_DOMAIN}&context=public" \
+    "${FS_DIR}/dialplan/default.xml" '<context ' || FAIL=1
+# sofia.conf is intentionally NOT synced: the stock vanilla loader stays
+# authoritative (the API render is mistrusted until stock-layout parity —
+# lab: stub overwrote the 889-byte stock loader). Follow-up: re-enable an
+# API-driven sofia.conf sync once the render matches the stock profile
+# layout (realm/domain pins, TLS bindings, gateways).
 
 if [ "${FAIL}" != "0" ]; then
     echo "ohngea-fs-sync: ERROR: some files not written; old files left in place" >&2
@@ -106,8 +143,10 @@ if [ "${FAIL}" != "0" ]; then
 fi
 
 # Live reload when FS is up; FS-down is fine (files are in place for boot).
+# fs_cli(1) defaults to 127.0.0.1 while a stock vanilla event_socket may
+# bind "::" (IPv6-only) — retry over ::1 before giving up.
 if command -v fs_cli >/dev/null 2>&1; then
-    if fs_cli -x reloadxml >/dev/null 2>&1; then
+    if fs_cli -x reloadxml >/dev/null 2>&1 || fs_cli -H ::1 -x reloadxml >/dev/null 2>&1; then
         echo "ohngea-fs-sync: reloadxml ok"
     else
         echo "ohngea-fs-sync: WARNING: fs_cli reloadxml failed (FS down?) — files written, reload on start" >&2

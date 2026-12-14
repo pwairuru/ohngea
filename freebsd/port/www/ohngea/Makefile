@@ -35,7 +35,8 @@ PGSQL_DESC=	PostgreSQL 18 server dependency
 NGINX_DESC=	Nginx reverse proxy dependency
 FREESWITCH_DESC=	FreeSWITCH media server dependency
 
-PGSQL_RUN_DEPENDS=	postgresql18-server:databases/postgresql18-server
+PGSQL_RUN_DEPENDS=	postgresql18-server:databases/postgresql18-server \
+			postgresql18-contrib:databases/postgresql18-contrib
 NGINX_RUN_DEPENDS=	nginx:www/nginx
 FREESWITCH_RUN_DEPENDS=	freeswitch:net/freeswitch
 

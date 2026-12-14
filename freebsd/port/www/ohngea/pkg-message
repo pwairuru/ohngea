@@ -36,7 +36,7 @@ Or manual steps:
      echo "admin password: ${APW}  (also: ohngea-url, /var/db/ohngea/url.txt)"
      # freeswitch & nginx are auto-configured by ohngea_init, or manually:
      # no mod_xml_curl on FreeBSD — render static config from the API:
-     ohngea-fs-sync   # writes directory/dialplan/sofia.conf.xml + reloadxml
+     ohngea-fs-sync   # writes directory/dialplan + reloadxml (sofia.conf stays stock)
      # (re-run after any API data change, then fs_cli -x reloadxml)
      # live CDR stays: mod_xml_cdr POSTs to the API (installed by ohngea_init)
      cp %%ETCDIR%%/nginx/ohngea.conf.sample /usr/local/etc/nginx/ohngea.conf

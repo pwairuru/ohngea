@@ -12,12 +12,22 @@ rcvar=ohngea_enable
 load_rc_config $name
 
 : ${ohngea_enable:=NO}
-: ${ohngea_user:=ohngea}
+# Run-as user knob. Deliberately NOT named ohngea_user: rc.subr would
+# su(1) to ${name}_user before exec, and daemon(8) -u then fails with
+# "failed to set user environment" (setlogin needs root — verified).
+# daemon(8) runs as root here and drops privileges itself via -u.
+: ${ohngea_run_as:=ohngea}
 : ${ohngea_host:=127.0.0.1}
 : ${ohngea_port:=8000}
 : ${ohngea_env_file:=%%ETCDIR%%/ohngea.env}
 
-command="%%PREFIX%%/bin/ongeapbx-api"
+command="/usr/sbin/daemon"
+# ongeapbx-api never forks: without daemon(8) `service ohngea start` holds
+# the foreground forever and wedges ohngea_init (observed 14+ min stall).
+# -p gives rc.subr a pidfile for stop/status; -u drops to the service
+# user; -o captures stdout/stderr; -H cooperates with newsyslog rotation.
+pidfile="/var/run/ohngea.pid"
+command_args="-c -H -p ${pidfile} -u ${ohngea_run_as} -o /var/log/ohngea/api.log -t ohngea %%PREFIX%%/bin/ongeapbx-api"
 procname="%%PREFIX%%/bin/ongeapbx-api"
 
 # NOTE: ongeapbx-api binds 0.0.0.0:${PORT} itself and migrates on boot
@@ -25,7 +35,9 @@ procname="%%PREFIX%%/bin/ongeapbx-api"
 ohngea_precmd() {
     # rc.subr PATH lacks /usr/local — env helpers live there.
     export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
-    install -d -o ${ohngea_user} -g ${ohngea_user} -m 755 /var/run /var/log/ohngea
+    # Only the log dir is created/chowned here — never /var/run itself
+    # (install -d -o would chown the system run dir; observed once).
+    install -d -o ${ohngea_run_as} -g ${ohngea_run_as} -m 755 /var/log/ohngea
     if [ -f "${ohngea_env_file}" ]; then
         set -a
         . "${ohngea_env_file}"
