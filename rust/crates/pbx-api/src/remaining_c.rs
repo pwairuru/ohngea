@@ -318,10 +318,7 @@ async fn delete_acl_node(
         )
             .into_response();
     }
-    let (Ok(parent), Ok(key)) = (
-        id.parse::<uuid::Uuid>(),
-        node.parse::<uuid::Uuid>(),
-    ) else {
+    let (Ok(parent), Ok(key)) = (id.parse::<uuid::Uuid>(), node.parse::<uuid::Uuid>()) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),

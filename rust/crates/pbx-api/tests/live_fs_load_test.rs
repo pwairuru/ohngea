@@ -56,6 +56,7 @@
 //! 9. Generator capacity: one sipp-load process per 50 UAs; N=100 needs
 //!    sipp-load-2 (load-split profile, disjoint users/ports/RTP slices).
 //! 10. CDR post latency: mod_xml_cdr HTTP-posts to rust-api at hangup; under
+//!
 //!    load the 60s fresh-pair window may need widening (operator call).
 //!
 //! Helpers mirror rust/crates/pbx-api/tests/live_fs_C_test.rs (read that

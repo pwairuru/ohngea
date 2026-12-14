@@ -50,7 +50,12 @@ fn live_api_base() -> String {
 }
 
 /// Minimal curl JSON helper: (http_status, parsed body or Null).
-fn curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -> (u16, serde_json::Value) {
+fn curl_json(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
     let mut cmd = Command::new("curl");
     let body_path = curl_body_path();
     cmd.arg("-s")
@@ -71,8 +76,13 @@ fn curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&str>) -
         cmd.arg("-d").arg(b);
     }
     cmd.arg(url);
-    let out = cmd.output().expect("curl must be installed for live C tests");
-    let status: u16 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
+    let out = cmd
+        .output()
+        .expect("curl must be installed for live C tests");
+    let status: u16 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
     let raw = std::fs::read_to_string(&body_path).unwrap_or_default();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     (status, v)
@@ -132,7 +142,11 @@ fn live_login(base: &str) -> String {
         None,
     );
     assert_eq!(s, 200, "live api bootstrap status: {st}");
-    if st.get("needs_setup").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if st
+        .get("needs_setup")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         let payload = serde_json::json!({
             "domain_name": LIVE_DOMAIN,
             "admin_username": ADMIN_USER,
@@ -170,7 +184,12 @@ fn live_login(base: &str) -> String {
 /// disposable live DB volume (`down -v` wipes them).
 fn ensure_infra_acl(base: &str, token: &str) {
     const WANT: [&str; 3] = ["127.0.0.1/32", "172.16.0.0/12", "192.168.0.0/16"];
-    let (s, v) = curl_json("GET", &format!("{base}/api/v1/access_controls"), Some(token), None);
+    let (s, v) = curl_json(
+        "GET",
+        &format!("{base}/api/v1/access_controls"),
+        Some(token),
+        None,
+    );
     assert_eq!(s, 200, "list acls: {v}");
     let mut uuid = v["data"]
         .as_array()
@@ -181,8 +200,14 @@ fn ensure_infra_acl(base: &str, token: &str) {
         .and_then(|a| a.get("access_control_uuid").and_then(|u| u.as_str()))
         .map(|u| u.to_string());
     if uuid.is_none() {
-        let payload = serde_json::json!({"name": "e2e-all", "access_control_default": "deny"}).to_string();
-        let (s, v) = curl_json("POST", &format!("{base}/api/v1/access_controls"), Some(token), Some(&payload));
+        let payload =
+            serde_json::json!({"name": "e2e-all", "access_control_default": "deny"}).to_string();
+        let (s, v) = curl_json(
+            "POST",
+            &format!("{base}/api/v1/access_controls"),
+            Some(token),
+            Some(&payload),
+        );
         assert_eq!(s, 201, "seed e2e-all: {v}");
         uuid = v["access_control_uuid"].as_str().map(|u| u.to_string());
     }
@@ -199,7 +224,11 @@ fn ensure_infra_acl(base: &str, token: &str) {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .filter_map(|n| n.get("node_cidr").and_then(|c| c.as_str()).map(|c| c.to_string()))
+        .filter_map(|n| {
+            n.get("node_cidr")
+                .and_then(|c| c.as_str())
+                .map(|c| c.to_string())
+        })
         .collect();
     for cidr in WANT {
         if have.iter().any(|c| c == cidr) {
@@ -237,13 +266,21 @@ fn seed_live_extension(base: &str, token: &str, ext: &str) -> String {
         Some(&payload),
     );
     if s == 201 {
-        return v["extension_uuid"].as_str().expect("create must return extension_uuid").to_string();
+        return v["extension_uuid"]
+            .as_str()
+            .expect("create must return extension_uuid")
+            .to_string();
     }
     assert_eq!(s, 409, "seed ext {ext}: unexpected {s} {v}");
     // Stale rows: resolve ALL matches + delete each (duplicate rows can
     // accumulate across runs; every one must go or the lookup may serve a
     // labelled twin) + recreate.
-    let (s, v) = curl_json("GET", &format!("{base}/api/v1/extensions?per_page=100"), Some(token), None);
+    let (s, v) = curl_json(
+        "GET",
+        &format!("{base}/api/v1/extensions?per_page=100"),
+        Some(token),
+        None,
+    );
     assert_eq!(s, 200, "list extensions: {v}");
     let uuids: Vec<String> = v["data"]
         .as_array()
@@ -251,9 +288,16 @@ fn seed_live_extension(base: &str, token: &str, ext: &str) -> String {
         .unwrap_or_default()
         .iter()
         .filter(|e| e.get("extension").and_then(|x| x.as_str()) == Some(ext))
-        .filter_map(|e| e.get("extension_uuid").and_then(|u| u.as_str()).map(|u| u.to_string()))
+        .filter_map(|e| {
+            e.get("extension_uuid")
+                .and_then(|u| u.as_str())
+                .map(|u| u.to_string())
+        })
         .collect();
-    assert!(!uuids.is_empty(), "conflicting ext {ext} rows must be listable");
+    assert!(
+        !uuids.is_empty(),
+        "conflicting ext {ext} rows must be listable"
+    );
     for uuid in &uuids {
         let (s, _) = curl_json(
             "DELETE",
@@ -261,7 +305,10 @@ fn seed_live_extension(base: &str, token: &str, ext: &str) -> String {
             Some(token),
             None,
         );
-        assert!(s == 200 || s == 204 || s == 404, "delete stale ext {ext}: {s}");
+        assert!(
+            s == 200 || s == 204 || s == 404,
+            "delete stale ext {ext}: {s}"
+        );
     }
     let (s, v) = curl_json(
         "POST",
@@ -270,7 +317,10 @@ fn seed_live_extension(base: &str, token: &str, ext: &str) -> String {
         Some(&payload),
     );
     assert_eq!(s, 201, "recreate ext {ext}: {v}");
-    v["extension_uuid"].as_str().expect("create must return extension_uuid").to_string()
+    v["extension_uuid"]
+        .as_str()
+        .expect("create must return extension_uuid")
+        .to_string()
 }
 
 fn delete_live_extension(base: &str, token: &str, uuid: &str) {
@@ -343,7 +393,11 @@ async fn live_C_bridge() {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter_map(|r| r.get("cdr_uuid").and_then(|u| u.as_str()).map(|u| u.to_string()))
+            .filter_map(|r| {
+                r.get("cdr_uuid")
+                    .and_then(|u| u.as_str())
+                    .map(|u| u.to_string())
+            })
             .collect()
     };
 
@@ -355,8 +409,7 @@ async fn live_C_bridge() {
             "originate user/{USER_A}@{LIVE_DOMAIN} &bridge(user/{USER_B}@{LIVE_DOMAIN})"
         ))
         .expect("live FS must answer originate");
-    let uuid = pbx_fs::esl::parse_originate_uuid(&raw)
-        .expect("originate must yield a real uuid");
+    let uuid = pbx_fs::esl::parse_originate_uuid(&raw).expect("originate must yield a real uuid");
     assert!(
         uuid.contains('-'),
         "real FS uuid expected, got {uuid:?} raw={raw:.200}"
@@ -366,8 +419,8 @@ async fn live_C_bridge() {
     // Channels must contain the uuid (poll 25x200ms: +OK precedes visibility).
     let mut found = false;
     for _ in 0..25 {
-        let chans = pbx_fs::esl::live_channels(&esl)
-            .expect("live FS must answer show channels as json");
+        let chans =
+            pbx_fs::esl::live_channels(&esl).expect("live FS must answer show channels as json");
         if chans.iter().any(|c| c.uuid == uuid) {
             found = true;
             break;
@@ -380,16 +433,21 @@ async fn live_C_bridge() {
     // Hold the answered call so billsec accrues (>=1s is the CDR bar).
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
 
-    let killed = esl.try_api(&format!("uuid_kill {uuid}")).unwrap_or_default();
-    assert!(killed.contains("+OK"), "uuid_kill must succeed, got {killed:?}");
+    let killed = esl
+        .try_api(&format!("uuid_kill {uuid}"))
+        .unwrap_or_default();
+    assert!(
+        killed.contains("+OK"),
+        "uuid_kill must succeed, got {killed:?}"
+    );
     eprintln!("[live_C] uuid_kill +OK: {:?}", t0.elapsed());
 
     // The kill must actually tear the channel down: poll until the uuid
     // vanishes from `show channels` (25x200ms; presence may linger briefly).
     let mut gone = false;
     for _ in 0..25 {
-        let chans = pbx_fs::esl::live_channels(&esl)
-            .expect("live FS must answer show channels as json");
+        let chans =
+            pbx_fs::esl::live_channels(&esl).expect("live FS must answer show channels as json");
         if !chans.iter().any(|c| c.uuid == uuid) {
             gone = true;
             break;
