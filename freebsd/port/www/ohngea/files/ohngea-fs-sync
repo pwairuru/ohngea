@@ -57,6 +57,14 @@ if [ "${FS_XML_PASSWORD}" = "ClueCon" ]; then
     echo "ohngea-fs-sync: WARNING: using factory FS_XML_PASSWORD — release API 401s it; use the rotated secret in ${OHNGEA_ENV_FILE}" >&2
 fi
 
+# Fail fast with a clear message when the FS conf dir is not writable
+# (running as non-root yields a misleading "empty response" otherwise).
+if ! : > "${FS_DIR}/.ohngea-write-test.$$" 2>/dev/null; then
+    echo "ohngea-fs-sync: ERROR: cannot write to ${FS_DIR} — run as root" >&2
+    exit 1
+fi
+rm -f "${FS_DIR}/.ohngea-write-test.$$"
+
 BASE="${OHNGEA_API}/api/internal/freeswitch/xml"
 
 # fetch_one <url> <dest> <marker>: GET with Basic auth, unwrap to an
@@ -106,8 +114,7 @@ fetch_one() {
     else
         {
             echo '<include>'
-            sed -e '/<?xml /d' -e '/<document[ >]/d' -e '/<\/document>/d' \
-                -e '/<section[^>]*>/d' -e '/<\/section>/d' "${_tmp}"
+            sed -e 's/<?xml[^?]*?>//g' -e 's|<document[^>]*>||g' -e 's|</document>||g' -e 's|<section[^>]*>||g' -e 's|</section>||g' "${_tmp}"
             echo '</include>'
         } > "${_out}"
     fi
