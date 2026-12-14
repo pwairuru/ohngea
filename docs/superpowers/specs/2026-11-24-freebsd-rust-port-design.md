@@ -20,10 +20,12 @@ not enough — port gets rewritten for Rust binary + static UI.
 - Phase A (lab parity fast): native FreeBSD `pbx-api` release binary runs on
   `.100` as `rc.d/ohngea`, behind nginx `:80`, with local Postgres 18 + valkey
   + `net/freeswitch`, migrates on boot, serves prebuilt `frontend/dist`.
-- End-to-end telephony on bare metal: 1001–1004 REGISTER via `mod_xml_curl`
-  Basic `freeswitch:ClueCon`, `sofia status` RUNNING, `originate … &bridge…`
-  answered + BYE, `show channels`, CDR `NORMAL_CLEARING` via `mod_xml_cdr`,
-  UI login `admin/ohngea` domain `pbx.local` at `http://<ip>/`.
+- End-to-end telephony on bare metal: 1001–1004 REGISTER via rendered
+  static configs (stock FS has no mod_xml_curl; ohngea-fs-sync renders API
+  XML to disk), `sofia status` RUNNING, `originate … &bridge…`
+  answered + BYE, `show channels`, CDR `NORMAL_CLEARING` via live
+  `mod_xml_cdr`, UI login `admin` domain `pbx.local` (generated password
+  from `ohngea-url`) at `http://<ip>/`.
 - Phase A ships installable `ohngea-0.1.0.pkg` from poudriere (even with
   `NO_BUILD`-style binary dist) so ISO `installerconfig` / `ohngea-install`
   (`pkg -c /mnt add /tmp/repo/All/ohngea-*.pkg`) keeps working.
@@ -196,10 +198,12 @@ Pick: A then B per 2026-11-24 user decision.
    `/var/db/ohngea/.init_done` skips all; `initdb` only when datadir
    missing; role/db only when missing; `JWT_SECRET` gen only on fresh env
    file; bootstrap 201/409 both ok. (Answered, doc updated.)
-5. Bootstrap creds — keep turnkey fixed `pbx.local` / `admin` / `ohngea`
-   (matches `README` + `docs/freebsd.md` FreePBX parity); motd + docs warn
-   to change password post-install. (My call, correct me when you approve
-   when you want generated.)
+5. Bootstrap creds — SUPERSEDED 2026-12-14: shipped init generates the admin
+    password on first boot (printed by `ohngea-url`, saved in
+    `/var/db/ohngea/url.txt`); domain stays `pbx.local`, FS pair stays stock
+    `freeswitch`/`ClueCon` (FS side is vanilla, never rotated — rotating the
+    env value breaks stock-ClueCon ESL auth). Docs + port aligned; E2E reads
+    the password from url.txt.
 6. Frontend bake — answered: `frontend/src/lib/api.ts`
    `API_BASE="/api/v1"` relative, plus root-relative `fetch` for login —
    no `VITE_*` bake needed; nginx `:80` serves UI + proxies `/api`.
