@@ -368,7 +368,11 @@ ohngea_init_start() {
     echo "=================================================="
     echo " Ohngea PBX ready!"
     echo " URL: ${URL}"
-    echo " Admin: ${ohngea_init_admin} / ${ohngea_init_password}"
+    if [ "${BOOTSTRAP_CREATED}" = "1" ]; then
+        echo " Admin: ${ohngea_init_admin} / ${ohngea_init_password}"
+    else
+        echo " Admin: ${ohngea_init_admin} (password unchanged — see /var/db/ohngea/url.txt)"
+    fi
     echo " Domain: ${ohngea_init_domain}"
     echo " API: ${URL}api/v1/health  Docs: ${URL}docs"
     echo "=================================================="
