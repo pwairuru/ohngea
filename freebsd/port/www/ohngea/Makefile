@@ -49,7 +49,7 @@ PORTDOCS=	README.md
 
 do-install:
 	${MKDIR} ${STAGEDIR}${WWWDIR}/static ${STAGEDIR}${ETCDIR}/nginx ${STAGEDIR}${ETCDIR}/freeswitch
-	${INSTALL_PROGRAM} ${WRKSRC}/pbx-api-freebsd-amd64 ${STAGEDIR}${PREFIX}/bin/pbx-api
+	${INSTALL_PROGRAM} ${WRKSRC}/ongeapbx-api-freebsd-amd64 ${STAGEDIR}${PREFIX}/bin/ongeapbx-api
 	(cd ${WRKSRC}/frontend/dist && ${COPYTREE_SHARE} . ${STAGEDIR}${WWWDIR}/static)
 	${INSTALL_DATA} ${FILESDIR}/ohngea.env.sample ${STAGEDIR}${ETCDIR}/ohngea.env.sample
 	${INSTALL_DATA} ${FILESDIR}/nginx.conf ${STAGEDIR}${ETCDIR}/nginx/nginx.conf.sample

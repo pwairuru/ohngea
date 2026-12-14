@@ -219,7 +219,8 @@ ohngea_init_start() {
     echo "=================================================="
     echo ""
 
-    mkdir -p /var/db/ohngea
+    mkdir -p /var/db/ohngea /var/db/ohngea/backups /var/db/ohngea/config
+    chown ohngea:ohngea /var/db/ohngea /var/db/ohngea/backups /var/db/ohngea/config 2>&1 | head -5
     if [ "${BOOTSTRAP_OK}" != "1" ]; then
         echo "ohngea_init: bootstrap failed, skipping url.txt/sentinel so a rerun retries" >&2
         return 1

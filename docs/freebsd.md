@@ -18,7 +18,7 @@ pkg update
 pkg install -y ohngea
 ```
 
-`ohngea` pkg pulls `postgresql18-server` `nginx` `freeswitch` (`net/freeswitch`) as deps — Rust single binary `bin/pbx-api`, no valkey/python. If you want an external DB, `pkg install -y ohngea` still works — deps are soft (OPTIONS).
+`ohngea` pkg pulls `postgresql18-server` `nginx` `freeswitch` (`net/freeswitch`) as deps — Rust single binary `bin/ongeapbx-api`, no valkey/python. If you want an external DB, `pkg install -y ohngea` still works — deps are soft (OPTIONS).
 
 ### Turnkey — one command
 
@@ -62,7 +62,7 @@ chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
 # DATABASE_URL ruling: postgresql:// scheme only — never postgresql+asyncpg://.
 # e.g. DATABASE_URL=postgresql://ohngea:${POSTGRES_PASSWORD}@localhost:5432/ohngea
 
-# 4) migrate — none needed: pbx-api runs SeaORM Migrator up on boot.
+# 4) migrate — none needed: ongeapbx-api runs SeaORM Migrator up on boot.
 # To apply pending migrations, restart: service ohngea restart
 
 # 5) freeswitch
@@ -223,7 +223,7 @@ Local staging without poudriere:
 ## Troubleshooting
 
 - `pkg update` 404: repo not yet pushed to gh-pages — check `https://ohngea.github.io/ohngea/FreeBSD:15:amd64/packagesite.pkg`
-- DB/migration issues: `pbx-api` migrates on boot (SeaORM Migrator up) — no alembic. Check `DATABASE_URL` in `ohngea.env`: `postgresql://` scheme only, never `postgresql+asyncpg://` (e.g. `postgresql://ohngea:ohngea@localhost:5432/ohngea`); then `service ohngea restart`
+- DB/migration issues: `ongeapbx-api` migrates on boot (SeaORM Migrator up) — no alembic. Check `DATABASE_URL` in `ohngea.env`: `postgresql://` scheme only, never `postgresql+asyncpg://` (e.g. `postgresql://ohngea:ohngea@localhost:5432/ohngea`); then `service ohngea restart`
 - `ohngea` exits 1 at startup: `JWT_SECRET` gate — empty, `test-secret`, or `dev-secret-change` refused. Set `JWT_SECRET=$(openssl rand -hex 32)` in `ohngea.env` (fresh installs get this via `ohngea_init`)
 - `freeswitch` not starting: check `xml_curl.conf.xml` gateway-url `127.0.0.1:8000` and `ohngea` running on `127.0.0.1:8000`
-- `ohngea` fails: `cat /var/log/ohngea.log` `journalctl` `service ohngea status`
+- `ohngea` fails: `service ohngea status` ; `cat /var/log/ohngea/ongeapbx-api.log` (or stdout when `LOG_FILE` unset)

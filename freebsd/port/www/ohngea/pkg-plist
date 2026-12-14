@@ -1,4 +1,4 @@
-bin/pbx-api
+bin/ongeapbx-api
 bin/ohngea-setup
 bin/ohngea-url
 @sample etc/ohngea/ohngea.env.sample etc/ohngea/ohngea.env

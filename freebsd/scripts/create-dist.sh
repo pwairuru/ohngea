@@ -6,7 +6,7 @@ VERSION=${1:-0.1.0}
 DISTNAME="ohngea-${VERSION}"
 WRK=/tmp/${DISTNAME}
 OUT=/tmp/${DISTNAME}.tar.gz
-NATIVE_BIN=/tmp/pbx-api-freebsd-amd64
+NATIVE_BIN=/tmp/ongeapbx-api-freebsd-amd64
 
 echo "== Creating dist ${OUT} from ${ROOT}"
 
@@ -36,8 +36,8 @@ fi
 
 # Inject natively built FreeBSD binary when present (built on 192.168.100.100)
 if [ -f "${NATIVE_BIN}" ]; then
-    cp "${NATIVE_BIN}" "${WRK}/pbx-api-freebsd-amd64"
-    chmod 755 "${WRK}/pbx-api-freebsd-amd64"
+    cp "${NATIVE_BIN}" "${WRK}/ongeapbx-api-freebsd-amd64"
+    chmod 755 "${WRK}/ongeapbx-api-freebsd-amd64"
     echo "Copied native binary ${NATIVE_BIN}"
 else
     echo "WARNING: ${NATIVE_BIN} not present; dist ships without prebuilt binary" >&2

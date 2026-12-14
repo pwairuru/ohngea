@@ -13,7 +13,7 @@ Usage: ohngea-setup <command>
 
 Commands:
   init        Enable + run first-boot init (delegates to service ohngea_init)
-  migrate     Note on migrate-on-boot (pbx-api migrates at startup)
+  migrate     Note on migrate-on-boot (ongeapbx-api migrates at startup)
   gen-secret  Generate JWT secret
   check       Health check services
   help        Show this
@@ -28,7 +28,7 @@ gen_secret() {
 }
 
 migrate() {
-    echo "pbx-api migrates on boot (SeaORM Migrator up) — no manual step needed."
+    echo "ongeapbx-api migrates on boot (SeaORM Migrator up) — no manual step needed."
     echo "To apply pending migrations, restart: service ohngea restart"
 }
 

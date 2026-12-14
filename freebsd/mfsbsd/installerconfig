@@ -52,7 +52,7 @@ if [ -d /tmp/repo/All ]; then
 fi
 # Fallback: try network install if local repo failed and network available (pkg+https)
 # Rust single binary — no valkey/python.
-if [ ! -f "${BSDINSTALL_CHROOT}/usr/local/bin/pbx-api" ]; then
+if [ ! -f "${BSDINSTALL_CHROOT}/usr/local/bin/ongeapbx-api" ]; then
   echo "Trying network pkg install (requires internet)..."
   pkg -c "${BSDINSTALL_CHROOT}" update 2>&1 | tail -10 || true
   pkg -c "${BSDINSTALL_CHROOT}" install -y ohngea postgresql18-server nginx freeswitch 2>&1 | tail -20 || echo "network pkg install also failed — check /tmp/repo"

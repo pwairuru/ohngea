@@ -11,13 +11,13 @@ freebsd/
     distinfo
     pkg-descr / pkg-message / pkg-plist
     files/
-      ohngea.in             # rc.d ohngea — single service, runs /usr/local/bin/pbx-api
+      ohngea.in             # rc.d ohngea — single service, runs /usr/local/bin/ongeapbx-api
       ohngea-init.in        # rc.d ohngea_init — first-boot init (DB, env, bootstrap, nginx/FS)
       ohngea-setup          # helper /usr/local/bin/ohngea-setup (init/migrate/check)
       ohngea-url            # helper /usr/local/bin/ohngea-url (prints http://<ip>/)
       ohngea.env.sample     # 12-factor env: DATABASE_URL postgresql:// only, JWT_SECRET gate
-      nginx.conf            # nginx main (large_client_header_buffers 4 16k edge rule)
-      ohngea.conf           # nginx vhost — :8000 localhost-only, never exposed directly
+      nginx.conf            # nginx main (large_client_header_buffers 4 16k edge rule) — installed as nginx.conf.sample
+      ohngea.conf           # nginx vhost — :8000 localhost-only, never exposed directly — installed as ohngea.conf.sample
       xml_curl.conf.xml.sample / xml_cdr.conf.xml.sample
   build/
     poudriere.conf          # poudriere jail config sample
@@ -57,7 +57,7 @@ fetch -o /usr/local/etc/pkg/repos/ohngea.conf https://ohngea.github.io/ohngea/Fr
 mkdir -p /usr/local/etc/pkg/fingerprints/ohngea
 fetch -o /usr/local/etc/pkg/fingerprints/ohngea/repo.pub https://ohngea.github.io/ohngea/repo.pub
 pkg update
-pkg install -y ohngea   # pulls postgresql18-server nginx freeswitch; single binary bin/pbx-api, no valkey/python
+pkg install -y ohngea   # pulls postgresql18-server nginx freeswitch; single binary bin/ongeapbx-api, no valkey/python
 # Turnkey:
 sysrc ohngea_init_enable=YES
 service ohngea_init start   # initdb, env (JWT_SECRET=$(openssl rand -hex 32)), migrate-on-boot, bootstrap pbx.local admin/ohngea
@@ -109,4 +109,4 @@ sudo poudriere bulk -j 151 -p ohngea www/ohngea
 
 ## Rebrand
 
-Project renamed fusionpbx → ohngea 2026-08-23. Legacy dir `fusionpbx/` kept ignored, not packaged. Phase A ships the Rust binary `bin/pbx-api` (Axum + SeaORM, migrates on boot) plus React static assets — no Python/venv/alembic/gunicorn/celery/valkey.
+Project renamed fusionpbx → ohngea 2026-08-23. Legacy dir `fusionpbx/` kept ignored, not packaged. Phase A ships the Rust binary `bin/ongeapbx-api` (Axum + SeaORM, migrates on boot) plus React static assets — no Python/venv/alembic/gunicorn/celery/valkey.

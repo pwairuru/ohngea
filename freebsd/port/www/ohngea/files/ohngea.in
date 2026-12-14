@@ -17,12 +17,13 @@ load_rc_config $name
 : ${ohngea_port:=8000}
 : ${ohngea_env_file:=%%ETCDIR%%/ohngea.env}
 
-command="%%PREFIX%%/bin/pbx-api"
-procname="%%PREFIX%%/bin/pbx-api"
+command="%%PREFIX%%/bin/ongeapbx-api"
+procname="%%PREFIX%%/bin/ongeapbx-api"
 
-# NOTE: pbx-api binds 0.0.0.0:${PORT} itself and migrates on boot
+# NOTE: ongeapbx-api binds 0.0.0.0:${PORT} itself and migrates on boot
 # (SeaORM Migrator up); ohngea_host is kept for helper health polls.
 ohngea_precmd() {
+    install -d -o ${ohngea_user} -g ${ohngea_user} -m 755 /var/run /var/log/ohngea
     if [ -f "${ohngea_env_file}" ]; then
         set -a
         . "${ohngea_env_file}"
@@ -34,6 +35,6 @@ ohngea_precmd() {
 
 start_precmd=ohngea_precmd
 
-required_files="%%ETCDIR%%/ohngea.env %%PREFIX%%/bin/pbx-api"
+required_files="%%ETCDIR%%/ohngea.env %%PREFIX%%/bin/ongeapbx-api"
 
 run_rc_command "$1"
