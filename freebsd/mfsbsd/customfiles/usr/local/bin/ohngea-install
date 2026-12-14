@@ -54,7 +54,8 @@ done
 # Ensure ohngea_init runs first boot with defaults (pbx.local admin/(generated, see ohngea-url))
 chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_domain="pbx.local" 2>&1 | head -5 || true
 chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_admin="admin" 2>&1 | head -5 || true
-chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_password="ohngea" 2>&1 | head -5 || true
+# No ohngea_init_password seed: empty default lets ohngea_init generate a
+# strong admin password (a seeded short value 422s bootstrap, no sentinel).
 
 # Pre-seed hostname and motd for URL hint
 echo 'ohngea' > "${BSDINSTALL_CHROOT}/etc/myname" 2>&1 | head -5 || true

@@ -69,6 +69,11 @@ ohngea_init_start() {
         done
     }
     rotate_placeholder JWT_SECRET 32 dev-secret-change test-secret CHANGE_ME
+    # FS_XML_PASSWORD rotates too (placeholder-guarded: already-strong
+    # values are never touched). Safe: the API and ohngea-fs-sync both
+    # read this file, and the xml_cdr url userinfo is re-rendered from
+    # it below. Must run before the xml_cdr render + fs-sync call.
+    rotate_placeholder FS_XML_PASSWORD 24 CHANGE_ME ClueCon
     # NOTE: FS_ESL_PASSWORD is intentionally NOT rotated. The FS side is the
     # stock vanilla event_socket.conf.xml (password ClueCon); rotating the env
     # value would break every ESL dial (originate/reloadxml auth fails) with no
@@ -145,6 +150,12 @@ ohngea_init_start() {
         if fetch -o - http://127.0.0.1:8000/health 2>&1 | grep -q "ok"; then break; fi
         sleep 2
     done
+    # Gate: API never came up — abort now with no sentinel/url.txt so a
+    # rerun retries from scratch (never record success against a dead API).
+    if ! fetch -o - http://127.0.0.1:8000/health 2>&1 | grep -q "ok"; then
+        echo "ohngea_init: API health check failed, aborting (no sentinel, rerun retries)" >&2
+        return 1
+    fi
 
     # 4) bootstrap: POST once when status says so; 201 + 409 both ok.
     # An empty admin password generates a strong one (printed below) — the
@@ -153,7 +164,13 @@ ohngea_init_start() {
         ohngea_init_password=$(openssl rand -hex 12)
     fi
     BOOTSTRAP_OK=1
-    if fetch -o - http://127.0.0.1:8000/api/v1/domains/bootstrap/status 2>&1 | grep -q '"needs_setup"[[:space:]]*:[[:space:]]*true'; then
+    # A failed status fetch must abort, not fall through to the "already
+    # bootstrapped" branch (which would write sentinel/url.txt unproven).
+    _bstat=$(fetch -o - http://127.0.0.1:8000/api/v1/domains/bootstrap/status 2>&1) || {
+        echo "ohngea_init: bootstrap status unreachable, aborting (no sentinel, rerun retries)" >&2
+        return 1
+    }
+    if printf '%s' "${_bstat}" | grep -q '"needs_setup"[[:space:]]*:[[:space:]]*true'; then
         echo "Bootstrapping domain ${ohngea_init_domain} admin ${ohngea_init_admin}..."
         BODY=$(printf '{"domain_name":"%s","admin_username":"%s","admin_password":"%s"}' \
             "$(json_escape "${ohngea_init_domain}")" \
@@ -355,18 +372,25 @@ ohngea_init_start() {
     echo "=================================================="
     echo ""
 
+    # url.txt carries the generated admin password: umask 077 + chmod 600
+    # keep it owner-only. motd.ohngea (/etc/motd are world-readable) never
+    # carries the password — URL + pointer to url.txt only.
+    umask 077
     mkdir -p /var/db/ohngea /var/db/ohngea/backups /var/db/ohngea/config
     chown ohngea:ohngea /var/db/ohngea /var/db/ohngea/backups /var/db/ohngea/config 2>&1 | head -5
     if [ "${BOOTSTRAP_OK}" != "1" ]; then
         echo "ohngea_init: bootstrap failed, skipping url.txt/sentinel so a rerun retries" >&2
+        umask 022
         return 1
     fi
-    echo "Ohngea PBX ready at ${URL} (admin/${ohngea_init_password})" > /etc/motd.ohngea 2>&1 | head -5
+    echo "Ohngea PBX ready at ${URL} (admin password in /var/db/ohngea/url.txt)" > /etc/motd.ohngea 2>&1 | head -5
     cat /etc/motd.ohngea >> /etc/motd 2>&1 | head -5
     echo "${URL} admin ${ohngea_init_password}" > /var/db/ohngea/url.txt
+    chmod 600 /var/db/ohngea/url.txt 2>&1 | head -5
     chown ohngea:ohngea /var/db/ohngea/url.txt 2>&1 | head -5
     touch /var/db/ohngea/.init_done
     chown ohngea:ohngea /var/db/ohngea/.init_done 2>&1 | head -5
+    umask 022
 
     echo "ohngea_init done"
 }
