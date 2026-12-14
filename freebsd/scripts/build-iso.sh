@@ -28,8 +28,9 @@ if [ ! -f "$BASE_TXZ" ]; then
     fetch -o /tmp/kernel.txz https://download.freebsd.org/releases/amd64/15.1-RELEASE/kernel.txz 2>&1 | tail -5 || true
 fi
 
-# Prepare repo dir for embedding
-REPO_DIR=/poudriere/data/packages/${JAIL}-${PORTS}/All
+# Prepare repo dir for embedding (poudriere default; override REPO_DIR when
+# the package was built outside poudriere, e.g. pkg-create from a staging dir)
+REPO_DIR=${REPO_DIR:-/poudriere/data/packages/${JAIL}-${PORTS}/All}
 MFSBSD_REPO=/tmp/mfsbsd-packages
 if [ -d "$REPO_DIR" ]; then
     mkdir -p "$MFSBSD_REPO"
@@ -42,6 +43,15 @@ if [ -d "$REPO_DIR" ]; then
         pkg repo "$MFSBSD_REPO" 2>&1 | tail -5
     fi
     echo "Embedded repo: $(ls -lh $MFSBSD_REPO | head -20)"
+    # Mirror the repo into customfiles so the ramdisk actually has
+    # /tmp/repo/All (installerconfig + ohngea-install read it from there;
+    # mfsbsd's PACKAGES_DIR alone does not land at /tmp/repo).
+    if ls "$MFSBSD_REPO"/ohngea-*.pkg >/dev/null 2>&1; then
+        mkdir -p "$CUSTOMDIR/tmp/repo"
+        rm -rf "$CUSTOMDIR/tmp/repo/All"
+        cp -R "$MFSBSD_REPO" "$CUSTOMDIR/tmp/repo/All"
+        echo "Mirrored repo to customfiles: $(ls "$CUSTOMDIR/tmp/repo/All" | head -5)"
+    fi
 else
     echo "No poudriere repo at $REPO_DIR, ISO will fetch from gh-pages" >&2
     mkdir -p "$MFSBSD_REPO"
