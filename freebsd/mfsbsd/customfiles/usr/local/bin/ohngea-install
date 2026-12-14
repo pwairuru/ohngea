@@ -51,7 +51,7 @@ fi
 for svc in postgresql nginx freeswitch ohngea ohngea_init; do
     chroot "${BSDINSTALL_CHROOT}" sysrc "${svc}_enable=YES" || true
 done
-# Ensure ohngea_init runs first boot with defaults (pbx.local admin/ohngea)
+# Ensure ohngea_init runs first boot with defaults (pbx.local admin/(generated, see ohngea-url))
 chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_domain="pbx.local" 2>&1 | head -5 || true
 chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_admin="admin" 2>&1 | head -5 || true
 chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_password="ohngea" 2>&1 | head -5 || true
@@ -60,7 +60,7 @@ chroot "${BSDINSTALL_CHROOT}" sysrc ohngea_init_password="ohngea" 2>&1 | head -5
 echo 'ohngea' > "${BSDINSTALL_CHROOT}/etc/myname" 2>&1 | head -5 || true
 cat > "${BSDINSTALL_CHROOT}/etc/motd.ohngea.install" <<MOTD
 Ohngea PBX — first boot will auto-setup.
-After reboot, open http://<this-host-ip>/  (admin / ohngea, domain pbx.local)
+After reboot, open http://<this-host-ip>/  (admin/(generated, see ohngea-url), domain pbx.local)
 Run: ohngea-url  or  cat /var/db/ohngea/url.txt
 MOTD
 cat "${BSDINSTALL_CHROOT}/etc/motd.ohngea.install" >> "${BSDINSTALL_CHROOT}/etc/motd" 2>&1 | head -5 || true
@@ -84,7 +84,7 @@ if [ -z "$IP" ]; then IP=$(ifconfig 2>&1 | grep "inet " | grep -v "127.0.0.1" | 
 echo ""
 echo "=================================================="
 echo " Ohngea PBX — http://${IP:-localhost}/"
-echo " Login: admin / ohngea  Domain: pbx.local"
+echo " Login: admin/(generated, see ohngea-url)  Domain: pbx.local"
 echo " Run: ohngea-url  cat /var/db/ohngea/url.txt"
 echo "=================================================="
 echo ""
@@ -97,6 +97,6 @@ if ! grep -q "ohngea-firstboot-msg" "${BSDINSTALL_CHROOT}/etc/rc.local" 2>&1; th
 fi
 
 echo "== Ohngea install complete. Reboot to ZFS. =="
-echo "After reboot, open http://<installed-host-ip>/  (admin/ohngea)"
+echo "After reboot, open http://<installed-host-ip>/  (admin/(generated, see ohngea-url))"
 echo "On console: ohngea-url  or  cat /var/db/ohngea/url.txt  or  cat /etc/motd"
 echo "To re-run setup: service ohngea_init restart  or  rm /var/db/ohngea/.init_done && service ohngea_init start"

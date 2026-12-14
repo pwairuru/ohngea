@@ -1,0 +1,118 @@
+#!/bin/sh
+# ohngea-fs-sync — render static FreeSWITCH config from the Ohngea API.
+#
+# WHY (no mod_xml_curl on FreeBSD): stock FreeBSD net/freeswitch 1.11.1_3
+# ships no mod_xml_curl/mod_xml_http (verified on builder: mod_sofia,
+# mod_dialplan_xml, mod_xml_cdr, mod_event_socket present), so directory /
+# dialplan cannot be served live. This helper GETs the API's internal FS
+# XML endpoint and writes static files, then asks a running FS to reload.
+# CDR stays live (mod_xml_cdr POSTs to the API); ESL stays live
+# (originate / channels / reloadxml).
+#
+# Re-run after API data changes (extensions, dialplans, sip profiles):
+#   ohngea-fs-sync [re-run after API data changes] ; fs_cli -x reloadxml
+# (the helper already attempts `fs_cli -x reloadxml` itself).
+#
+# Knobs (all optional):
+#   OHNGEA_ENV_FILE  env file carrying FS_XML_USER / FS_XML_PASSWORD
+#                    (default /usr/local/etc/ohngea/ohngea.env)
+#   FS_XML_USER / FS_XML_PASSWORD  credentials; the env file wins when it
+#                    sets them, else the environment, else the debug
+#                    defaults below. NOTE: the release API refuses the
+#                    factory ClueCon password (401) — ohngea_init rotates
+#                    FS_XML_PASSWORD on first boot, so normally the env
+#                    file already carries the working secret.
+#   OHNGEA_API       API base URL (default http://127.0.0.1:8000)
+#   FS_SYNC_DOMAIN   tenant domain rendered into directory/dialplan static
+#                    files (default pbx.local). Static render is
+#                    single-domain: multi-tenant hosts re-run per domain
+#                    with FS_SYNC_DOMAIN set (same three targets overwritten
+#                    per run — last domain wins; one FS instance serves one
+#                    static domain document).
+#   FS_DIR           FreeSWITCH conf dir (default /usr/local/etc/freeswitch)
+
+set -u
+
+: "${OHNGEA_ENV_FILE:=/usr/local/etc/ohngea/ohngea.env}"
+: "${OHNGEA_API:=http://127.0.0.1:8000}"
+: "${FS_SYNC_DOMAIN:=pbx.local}"
+: "${FS_DIR:=/usr/local/etc/freeswitch}"
+: "${FS_XML_USER:=freeswitch}"
+: "${FS_XML_PASSWORD:=ClueCon}"
+
+# The env file (written by ohngea_init with rotated secrets) wins over the
+# debug defaults above when it sets the keys — read without sourcing it.
+_env_val() {
+    [ -f "${OHNGEA_ENV_FILE}" ] || return 0
+    sed -n "s/^$1=//p" "${OHNGEA_ENV_FILE}" 2>/dev/null | tail -1 | \
+        sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"
+}
+_file_user=$(_env_val FS_XML_USER)
+_file_pass=$(_env_val FS_XML_PASSWORD)
+[ -n "${_file_user}" ] && FS_XML_USER="${_file_user}"
+[ -n "${_file_pass}" ] && FS_XML_PASSWORD="${_file_pass}"
+
+if [ "${FS_XML_PASSWORD}" = "ClueCon" ]; then
+    echo "ohngea-fs-sync: WARNING: using factory FS_XML_PASSWORD — release API 401s it; use the rotated secret in ${OHNGEA_ENV_FILE}" >&2
+fi
+
+BASE="${OHNGEA_API}/api/internal/freeswitch/xml"
+
+# fetch_one <url> <dest>: GET with Basic auth, atomic write, validate XML.
+# Returns 0 on success, 1 on failure (dest left untouched).
+fetch_one() {
+    _url="$1"; _dest="$2"; _tmp="${_dest}.tmp.$$"
+    if command -v fetch >/dev/null 2>&1; then
+        fetch -q -o "${_tmp}" \
+            --http-user="${FS_XML_USER}" \
+            --http-password="${FS_XML_PASSWORD}" \
+            "${_url}" 2>/dev/null
+    elif command -v curl >/dev/null 2>&1; then
+        curl -sS --fail -u "${FS_XML_USER}:${FS_XML_PASSWORD}" \
+            -o "${_tmp}" "${_url}" 2>/dev/null
+    else
+        echo "ohngea-fs-sync: ERROR: need fetch(1) or curl(1)" >&2
+        return 1
+    fi
+    if [ ! -s "${_tmp}" ]; then
+        echo "ohngea-fs-sync: ERROR: empty response for ${_dest} (API down or 401?)" >&2
+        rm -f "${_tmp}"
+        return 1
+    fi
+    # Sanity: an FS XML document or a configuration shell — never an
+    # error page or JSON deny.
+    if ! grep -q -e 'type="freeswitch/xml"' -e '<configuration ' "${_tmp}" 2>/dev/null; then
+        echo "ohngea-fs-sync: ERROR: unexpected content for ${_dest} (first line: $(head -1 "${_tmp}"))" >&2
+        rm -f "${_tmp}"
+        return 1
+    fi
+    mkdir -p "$(dirname "${_dest}")"
+    mv "${_tmp}" "${_dest}"
+    echo "ohngea-fs-sync: wrote ${_dest}"
+}
+
+FAIL=0
+fetch_one "${BASE}?section=directory&key_value=${FS_SYNC_DOMAIN}" \
+    "${FS_DIR}/directory/default.xml" || FAIL=1
+fetch_one "${BASE}?section=dialplan&key_value=default&context=default" \
+    "${FS_DIR}/dialplan/default.xml" || FAIL=1
+fetch_one "${BASE}?section=configuration&key_value=sofia.conf" \
+    "${FS_DIR}/autoload_configs/sofia.conf.xml" || FAIL=1
+
+if [ "${FAIL}" != "0" ]; then
+    echo "ohngea-fs-sync: ERROR: some files not written; old files left in place" >&2
+    exit 1
+fi
+
+# Live reload when FS is up; FS-down is fine (files are in place for boot).
+if command -v fs_cli >/dev/null 2>&1; then
+    if fs_cli -x reloadxml >/dev/null 2>&1; then
+        echo "ohngea-fs-sync: reloadxml ok"
+    else
+        echo "ohngea-fs-sync: WARNING: fs_cli reloadxml failed (FS down?) — files written, reload on start" >&2
+    fi
+else
+    echo "ohngea-fs-sync: WARNING: fs_cli not found — files written, reload on start" >&2
+fi
+
+exit 0

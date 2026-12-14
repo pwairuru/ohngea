@@ -1,6 +1,6 @@
 # FreeBSD — Ohngea PBX
 
-Turnkey like FreePBX: install, reboot, open `http://<your-ip>/` in browser → login `admin` / `ohngea` (domain `pbx.local`). No manual DB or nginx needed.
+Turnkey like FreePBX: install, reboot, open `http://<your-ip>/` in browser → login `admin` (domain `pbx.local`, password printed by `ohngea-url`). No manual DB or nginx needed.
 
 Install on vanilla FreeBSD 15.1 VPS via `pkg install ohngea` (pkg repo) or build hybrid ISO with ohngea preinstalled (auto ZFS + browser URL).
 
@@ -25,8 +25,8 @@ pkg install -y ohngea
 ```sh
 pkg install -y ohngea
 sysrc ohngea_init_enable=YES
-service ohngea_init start   # auto: initdb, env, migrate, bootstrap pbx.local admin/ohngea
-ohngea-url                  # prints http://192.168.100.100/  admin/ohngea
+service ohngea_init start   # auto: initdb, env, migrate, bootstrap pbx.local admin/(generated, see ohngea-url)
+ohngea-url                  # prints http://192.168.100.100/  admin/(generated, see ohngea-url)
 # Now open http://<your-ip>/ in browser — like FreePBX
 ```
 
@@ -65,10 +65,11 @@ chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
 # 4) migrate — none needed: ongeapbx-api runs SeaORM Migrator up on boot.
 # To apply pending migrations, restart: service ohngea restart
 
-# 5) freeswitch
-cp /usr/local/etc/ohngea/freeswitch/xml_curl.conf.xml.sample \
-   /usr/local/etc/freeswitch/autoload_configs/xml_curl.conf.xml
-# ensure gateway-url http://127.0.0.1:8000/api/internal/freeswitch/xml
+# 5) freeswitch — static config (no mod_xml_curl on FreeBSD)
+# Render directory/dialplan/sofia from the API, then start FS:
+ohngea-fs-sync
+# (re-run after any API data change, then fs_cli -x reloadxml)
+# live CDR stays: mod_xml_cdr POSTs to the API (installed by ohngea_init)
 service freeswitch start
 
 # 6) nginx — turnkey vhost already in /usr/local/etc/ohngea/nginx/
@@ -84,7 +85,7 @@ service ohngea start
 
 ohngea-url
 curl http://127.0.0.1:8000/health   # localhost diagnostics only — browsers use http://<ip>/
-# Browser: http://<ip>/  login admin/ohngea  domain pbx.local
+# Browser: http://<ip>/  login admin/(generated, see ohngea-url)  domain pbx.local
 ```
 
 Helpers: `ohngea-setup`, `ohngea-url`, `cat /var/db/ohngea/url.txt`, `cat /etc/motd.ohngea`.
@@ -139,8 +140,8 @@ ohngea-install ada0   # GPT ESP 260M + ZFS stripe zroot, pkg install ohngea, ena
 ohngea-install auto   # auto-detect disk
 reboot
 # After reboot to ZFS (first boot takes ~30s):
-# Console shows: Ohngea PBX — http://192.168.100.100/  admin/ohngea
-# Browser: open http://<installed-ip>/  login admin / ohngea  domain pbx.local
+# Console shows: Ohngea PBX — http://192.168.100.100/  admin/(generated, see ohngea-url)
+# Browser: open http://<installed-ip>/  login admin/(generated, see ohngea-url)  domain pbx.local
 # Console helpers:
 ohngea-url
 cat /var/db/ohngea/url.txt
@@ -156,7 +157,7 @@ Manual `bsdinstall zfsboot` also works — then `pkg install ohngea` same as VPS
 After first boot (VPS `ohngea_init` or ISO reboot):
 
 ```
-http://<server-ip>/          # Ohngea login (admin / ohngea)
+http://<server-ip>/          # Ohngea login (admin/(generated, see ohngea-url))
 http://<server-ip>/docs      # API docs
 http://<server-ip>/api/v1/health
 ```
@@ -225,5 +226,8 @@ Local staging without poudriere:
 - `pkg update` 404: repo not yet pushed to gh-pages — check `https://ohngea.github.io/ohngea/FreeBSD:15:amd64/packagesite.pkg`
 - DB/migration issues: `ongeapbx-api` migrates on boot (SeaORM Migrator up) — no alembic. Check `DATABASE_URL` in `ohngea.env`: `postgresql://` scheme only, never `postgresql+asyncpg://` (e.g. `postgresql://ohngea:ohngea@localhost:5432/ohngea`); then `service ohngea restart`
 - `ohngea` exits 1 at startup: `JWT_SECRET` gate — empty, `test-secret`, or `dev-secret-change` refused. Set `JWT_SECRET=$(openssl rand -hex 32)` in `ohngea.env` (fresh installs get this via `ohngea_init`)
-- `freeswitch` not starting: check `xml_curl.conf.xml` gateway-url `127.0.0.1:8000` and `ohngea` running on `127.0.0.1:8000`
+- `freeswitch` not starting: run `ohngea-fs-sync` (needs API on
+  `127.0.0.1:8000`), check `service ohngea status`, then
+  `service freeswitch start`. Directory/dialplan/sofia are static files
+  (no mod_xml_curl on FreeBSD); CDR (mod_xml_cdr) and ESL stay live.
 - `ohngea` fails: `service ohngea status` ; `cat /var/log/ohngea/ongeapbx-api.log` (or stdout when `LOG_FILE` unset)

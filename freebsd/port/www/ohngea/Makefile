@@ -54,10 +54,10 @@ do-install:
 	${INSTALL_DATA} ${FILESDIR}/ohngea.env.sample ${STAGEDIR}${ETCDIR}/ohngea.env.sample
 	${INSTALL_DATA} ${FILESDIR}/nginx.conf ${STAGEDIR}${ETCDIR}/nginx/nginx.conf.sample
 	${INSTALL_DATA} ${FILESDIR}/ohngea.conf ${STAGEDIR}${ETCDIR}/nginx/ohngea.conf.sample
-	${INSTALL_DATA} ${FILESDIR}/xml_curl.conf.xml.sample ${STAGEDIR}${ETCDIR}/freeswitch/xml_curl.conf.xml.sample
 	${INSTALL_DATA} ${FILESDIR}/xml_cdr.conf.xml.sample ${STAGEDIR}${ETCDIR}/freeswitch/xml_cdr.conf.xml.sample
 	${INSTALL_SCRIPT} ${FILESDIR}/ohngea-setup ${STAGEDIR}${PREFIX}/bin/ohngea-setup
 	${INSTALL_SCRIPT} ${FILESDIR}/ohngea-url ${STAGEDIR}${PREFIX}/bin/ohngea-url
+	${INSTALL_SCRIPT} ${FILESDIR}/ohngea-fs-sync ${STAGEDIR}${PREFIX}/bin/ohngea-fs-sync
 
 do-install-DOCS-on:
 	${MKDIR} ${STAGEDIR}${DOCSDIR}

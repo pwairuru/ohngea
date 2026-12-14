@@ -7,7 +7,7 @@ Turnkey (like FreePBX) — one command, then open browser:
 
   sysrc ohngea_init_enable=YES
   service ohngea_init start   # auto: initdb, env, migrate, bootstrap
-  ohngea-url                  # shows http://<your-ip>/  admin/ohngea
+  ohngea-url                  # shows http://<your-ip>/  admin/(generated, see ohngea-url)
 
 Or manual steps:
 
@@ -30,19 +30,23 @@ Or manual steps:
      service ohngea start && sleep 3   # pbx-api runs migrations on boot
      curl -X POST http://127.0.0.1:8000/api/v1/domains/bootstrap -H "Content-Type: application/json" -d '{"domain_name":"pbx.local","admin_username":"admin","admin_password":"ohngea"}'
      # freeswitch & nginx are auto-configured by ohngea_init, or manually:
-     cp %%ETCDIR%%/freeswitch/xml_curl.conf.xml.sample /usr/local/etc/freeswitch/autoload_configs/xml_curl.conf.xml
+     # no mod_xml_curl on FreeBSD — render static config from the API:
+     ohngea-fs-sync   # writes directory/dialplan/sofia.conf.xml + reloadxml
+     # (re-run after any API data change, then fs_cli -x reloadxml)
+     # live CDR stays: mod_xml_cdr POSTs to the API (installed by ohngea_init)
      cp %%ETCDIR%%/nginx/ohngea.conf.sample /usr/local/etc/nginx/ohngea.conf
      cp %%ETCDIR%%/nginx/nginx.conf.sample /usr/local/etc/nginx/nginx.conf  # if no nginx.conf exists
      nginx -t && service nginx start && service freeswitch start
 
 Browser URL:
-  ohngea-url          # prints http://<ip>/  + admin/ohngea
+  ohngea-url          # prints http://<ip>/  + admin/(generated, see ohngea-url)
   fetch -o - http://127.0.0.1:8000/health
-  open http://<your-server-ip>/  (login: admin / ohngea, domain: pbx.local)
+  open http://<your-server-ip>/  (login: admin/(generated, see ohngea-url), domain: pbx.local)
 
 Helpers:
   ohngea-setup --help
   ohngea-url
+  ohngea-fs-sync   # re-render static FS config after API data changes
   cat /var/db/ohngea/url.txt
   cat /etc/motd.ohngea
 

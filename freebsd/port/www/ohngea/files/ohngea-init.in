@@ -62,8 +62,11 @@ ohngea_init_start() {
         done
     }
     rotate_placeholder JWT_SECRET 32 dev-secret-change test-secret CHANGE_ME
-    rotate_placeholder FS_ESL_PASSWORD 24 ClueCon CHANGE_ME
-    rotate_placeholder FS_XML_PASSWORD 24 ClueCon CHANGE_ME
+    # NOTE: FS_ESL_PASSWORD is intentionally NOT rotated. The FS side is the
+    # stock vanilla event_socket.conf.xml (password ClueCon); rotating the env
+    # value would break every ESL dial (originate/reloadxml auth fails) with no
+    # FS-side config to match it. FS_XML_PASSWORD rotation is safe (API and
+    # ohngea-fs-sync both read this file).
     # Database password: fresh value for the placeholder, kept in sync with
     # DATABASE_URL (which carries the same credential, not a reference).
     if grep -q "^POSTGRES_PASSWORD=CHANGE_ME$" "${ohngea_env_file}" 2>/dev/null; then
@@ -153,20 +156,24 @@ ohngea_init_start() {
         echo "Domain already bootstrapped, skipping"
     fi
 
-    # 5) freeswitch samples: install only when target missing.
-    if [ -f %%ETCDIR%%/freeswitch/xml_curl.conf.xml.sample ]; then
-        if [ ! -f /usr/local/etc/freeswitch/autoload_configs/xml_curl.conf.xml ]; then
-            mkdir -p /usr/local/etc/freeswitch/autoload_configs
-            cp %%ETCDIR%%/freeswitch/xml_curl.conf.xml.sample /usr/local/etc/freeswitch/autoload_configs/xml_curl.conf.xml
-            echo "Installed freeswitch xml_curl.conf.xml"
-        fi
-    fi
+    # 5) freeswitch: live CDR stays (mod_xml_cdr POSTs to the API); static
+    # directory/dialplan/sofia come from ohngea-fs-sync — stock FreeBSD
+    # net/freeswitch has no mod_xml_curl, so there is no xml_curl overlay.
+    # event_socket: stock vanilla already answers 127.0.0.1:8021 with
+    # password ClueCon (what the API dials via FS_ESL_HOST/PORT) — no
+    # overlay, so ESL originate/channels/reload works unmodified.
     if [ -f %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample ]; then
         if [ ! -f /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml ]; then
             mkdir -p /usr/local/etc/freeswitch/autoload_configs
             cp %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml
             echo "Installed freeswitch xml_cdr.conf.xml"
         fi
+    fi
+    # Static config render (API is up: step 3 migrated/booted it, step 4
+    # bootstrapped the domain). Tolerates FS-down (warn only, files stay
+    # for boot). Re-run `ohngea-fs-sync` after API data changes.
+    if command -v ohngea-fs-sync >/dev/null 2>&1; then
+        ohngea-fs-sync 2>&1 | tail -10 || true
     fi
 
     # 6) nginx turnkey: install only when target missing.

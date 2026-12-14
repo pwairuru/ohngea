@@ -24,7 +24,7 @@ echo " Docs: http://${IP}/docs"
 if [ -f /var/db/ohngea/url.txt ]; then
     echo " Credentials: $(cat /var/db/ohngea/url.txt 2>&1 | cut -d' ' -f2-)"
 else
-    echo " Credentials: admin / ohngea (default, change via ohngea-setup)"
+    echo " Credentials: generated at first boot (service ohngea_init start); rerun ohngea-url after"
 fi
 echo ""
 echo " Services:"

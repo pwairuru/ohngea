@@ -37,7 +37,7 @@ freebsd/
 
 ## Quick start — turnkey like FreePBX
 
-After install, open `http://<your-ip>/` in browser → login `admin` / `ohngea` (domain `pbx.local`).
+After install, open `http://<your-ip>/` in browser → login `admin` (domain `pbx.local`, password printed by `ohngea-url`).
 
 ### Package on vanilla 15.1 VPS
 
@@ -60,8 +60,8 @@ pkg update
 pkg install -y ohngea   # pulls postgresql18-server nginx freeswitch; single binary bin/ongeapbx-api, no valkey/python
 # Turnkey:
 sysrc ohngea_init_enable=YES
-service ohngea_init start   # initdb, env (JWT_SECRET=$(openssl rand -hex 32)), migrate-on-boot, bootstrap pbx.local admin/ohngea
-ohngea-url   # -> http://192.168.100.100/  admin/ohngea
+service ohngea_init start   # initdb, env (JWT_SECRET=$(openssl rand -hex 32)), migrate-on-boot, bootstrap pbx.local admin/(generated, see ohngea-url)
+ohngea-url   # -> http://192.168.100.100/  admin/(generated, see ohngea-url)
 # Now open http://<your-ip>/ in browser (nginx edge only — never expose :8000 directly)
 ```
 
@@ -79,7 +79,7 @@ freebsd/scripts/build-iso.sh  # on builder with mfsbsd-tools
 dd if=/tmp/ohngea-15.1-amd64.iso of=/dev/da0 bs=1M status=progress
 # Boot ISO: auto 5s countdown → zfsinstall → pkg add ohngea → reboot
 # After reboot:
-# Console shows: Ohngea PBX — http://192.168.100.100/  admin/ohngea
+# Console shows: Ohngea PBX — http://192.168.100.100/  admin/(generated, see ohngea-url)
 # Browser: http://<installed-ip>/  (also /docs, /api/v1/health)
 # Console: ohngea-url ; cat /var/db/ohngea/url.txt ; cat /etc/motd.ohngea
 ```

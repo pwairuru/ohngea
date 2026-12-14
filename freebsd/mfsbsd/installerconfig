@@ -2,7 +2,7 @@
 # installerconfig — bsdinstall scripted auto-install for Ohngea turnkey ISO
 # This runs inside mfsBSD ramdisk on boot. Like FreePBX ISO, it wipes the first
 # disk, creates ZFS, installs Ohngea + deps, and reboots to a ready-to-use PBX
-# with URL http://<ip>/  (admin/ohngea). No manual steps.
+# with URL http://<ip>/  (admin/(generated, see ohngea-url)). No manual steps.
 # For manual install, boot ISO and run: ohngea-install <disk>
 
 # --- Auto-detect first disk (prefer largest, else first) ---
@@ -72,7 +72,7 @@ echo 'ohngea' > "${BSDINSTALL_CHROOT}/etc/myname" 2>&1 | head -5 || true
 cat > "${BSDINSTALL_CHROOT}/etc/motd.ohngea" <<MOTD
 Ohngea PBX — installed to ZFS zroot on /dev/${DISK}
 First boot will auto-setup DB and bootstrap domain.
-After reboot: open http://<this-host-ip>/  login admin / ohngea  domain pbx.local
+After reboot: open http://<this-host-ip>/  login admin/(generated, see ohngea-url)  domain pbx.local
 Console: ohngea-url  |  cat /var/db/ohngea/url.txt  |  cat /etc/motd.ohngea
 MOTD
 cat "${BSDINSTALL_CHROOT}/etc/motd.ohngea" >> "${BSDINSTALL_CHROOT}/etc/motd" 2>&1 | head -5 || true
@@ -95,7 +95,7 @@ if [ -z "$IP" ]; then IP=$(ifconfig 2>&1 | grep "inet " | grep -v "127.0.0.1" | 
 echo ""
 echo "=================================================="
 echo " Ohngea PBX — http://${IP:-localhost}/"
-echo " Login: admin / ohngea  Domain: pbx.local"
+echo " Login: admin/(generated, see ohngea-url)  Domain: pbx.local"
 echo " Run: ohngea-url  cat /var/db/ohngea/url.txt"
 echo "=================================================="
 echo ""
@@ -110,7 +110,7 @@ echo ""
 echo "=================================================="
 echo " Ohngea install to /dev/${DISK} complete."
 echo " Rebooting in 5s to ZFS... After reboot:"
-echo "   http://<host-ip>/  admin / ohngea"
+echo "   http://<host-ip>/  admin/(generated, see ohngea-url)"
 echo "=================================================="
 sleep 5
 reboot
