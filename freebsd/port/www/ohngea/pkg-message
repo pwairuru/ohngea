@@ -6,8 +6,8 @@ Ohngea PBX installed to %%WWWDIR%%.
 Turnkey (like FreePBX) — one command, then open browser:
 
   sysrc ohngea_init_enable=YES
-  service ohngea_init start   # auto: initdb, env, migrate, bootstrap
-  ohngea-url                  # shows http://<your-ip>/  admin/(generated, see ohngea-url)
+  service ohngea_init start   # auto: user, initdb, env, migrate, bootstrap, fs-sync, enables
+  ohngea-url                  # shows http://<your-ip>/ + admin/(generated, see ohngea-url)
 
 Or manual steps:
 
@@ -20,15 +20,20 @@ Or manual steps:
      # check: cat /var/db/ohngea/url.txt ; cat /etc/motd.ohngea
 
   3) Or manual without ohngea_init:
+     pw groupadd ohngea 2>/dev/null; pw useradd -n ohngea -g ohngea -s /usr/sbin/nologin -d /nonexistent -c "Ohngea PBX" 2>/dev/null || true
      service postgresql initdb && service postgresql start
-     psql -U postgres -c "CREATE USER ohngea WITH PASSWORD 'ohngea';"
+     DB_PW=$(openssl rand -hex 24)
+     psql -U postgres -c "CREATE USER ohngea WITH PASSWORD '${DB_PW}';"
      psql -U postgres -c "CREATE DATABASE ohngea OWNER ohngea;"
      psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;" ohngea
      cp %%ETCDIR%%/ohngea.env.sample %%ETCDIR%%/ohngea.env
-     vi %%ETCDIR%%/ohngea.env  # set JWT_SECRET=$(openssl rand -hex 32)
+     vi %%ETCDIR%%/ohngea.env  # set DATABASE_URL password + JWT_SECRET=$(openssl rand -hex 32); keep FS_ESL_PASSWORD=ClueCon (stock FS)
      chmod 640 %%ETCDIR%%/ohngea.env && chown ohngea:ohngea %%ETCDIR%%/ohngea.env
      service ohngea start && sleep 3   # pbx-api runs migrations on boot
-     curl -X POST http://127.0.0.1:8000/api/v1/domains/bootstrap -H "Content-Type: application/json" -d '{"domain_name":"pbx.local","admin_username":"admin","admin_password":"ohngea"}'
+     # pkg install -y curl  # if curl is missing; then bootstrap (12+ char password):
+     APW=$(openssl rand -hex 12)
+     curl -X POST http://127.0.0.1:8000/api/v1/domains/bootstrap -H "Content-Type: application/json" -d '{"domain_name":"pbx.local","admin_username":"admin","admin_password":"'"${APW}"'"}'
+     echo "admin password: ${APW}  (also: ohngea-url, /var/db/ohngea/url.txt)"
      # freeswitch & nginx are auto-configured by ohngea_init, or manually:
      # no mod_xml_curl on FreeBSD — render static config from the API:
      ohngea-fs-sync   # writes directory/dialplan/sofia.conf.xml + reloadxml

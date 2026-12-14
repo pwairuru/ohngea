@@ -41,7 +41,8 @@ Single service `ohngea` only — no worker/beat/valkey (Rust binary migrates on 
 sysrc postgresql_enable=YES nginx_enable=YES freeswitch_enable=YES
 sysrc ohngea_enable=YES ohngea_init_enable=YES
 
-# 2) init postgres (first time)
+# 2) init postgres (first time) + service user (init would create it)
+pw groupadd ohngea 2>/dev/null; pw useradd -n ohngea -g ohngea -s /usr/sbin/nologin -d /nonexistent -c "Ohngea PBX" 2>/dev/null || true
 service postgresql initdb
 service postgresql start
 # Generate once, reuse for role + env below (never commit the value):
@@ -53,9 +54,10 @@ psql -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;" ohngea
 # 3) config — JWT_SECRET gate: the release binary exits 1 on empty,
 # test-secret, dev-secret-change, or a leftover CHANGE_ME. Always set fresh secrets:
 cp /usr/local/etc/ohngea/ohngea.env.sample /usr/local/etc/ohngea/ohngea.env
-# Replace every CHANGE_ME (JWT_SECRET, POSTGRES_PASSWORD, FS_ESL_PASSWORD,
+# Replace every CHANGE_ME except FS_ESL_PASSWORD (JWT_SECRET, POSTGRES_PASSWORD,
 # FS_XML_PASSWORD) — e.g. JWT_SECRET=$(openssl rand -hex 32) — and set
 # DATABASE_URL=postgresql://ohngea:${DB_PW}@localhost:5432/ohngea
+# Keep FS_ESL_PASSWORD=ClueCon: stock event_socket answers ClueCon.
 vi /usr/local/etc/ohngea/ohngea.env
 chmod 640 /usr/local/etc/ohngea/ohngea.env
 chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
@@ -82,9 +84,13 @@ nginx -t && service nginx start
 
 # 7) app (single service)
 service ohngea start
+sleep 3   # migrate-on-boot, then bootstrap (12+ char admin password):
+APW=$(openssl rand -hex 12)
+curl -X POST http://127.0.0.1:8000/api/v1/domains/bootstrap -H "Content-Type: application/json" -d '{"domain_name":"pbx.local","admin_username":"admin","admin_password":"'"${APW}"'"}'
+echo "admin password: ${APW}"
 
 ohngea-url
-curl http://127.0.0.1:8000/health   # localhost diagnostics only — browsers use http://<ip>/
+fetch -o - http://127.0.0.1:8000/health   # localhost diagnostics only — browsers use http://<ip>/
 # Browser: http://<ip>/  login admin/(generated, see ohngea-url)  domain pbx.local
 ```
 
