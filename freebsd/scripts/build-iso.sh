@@ -5,6 +5,7 @@ JAIL=${JAIL:-151}
 PORTS=${PORTS:-ohngea}
 WRKDIR=${WRKDIR:-/tmp/mfsbsd}
 OUT=${OUT:-/tmp/ohngea-15.1-amd64.iso}
+CUSTOMDIR=$(pwd)/freebsd/mfsbsd/customfiles
 
 echo "== Ohngea ISO build (mfsBSD) =="
 
@@ -58,7 +59,6 @@ else
 fi
 
 # Prepare customfiles
-CUSTOMDIR=$(pwd)/freebsd/mfsbsd/customfiles
 mkdir -p "$CUSTOMDIR/usr/local/etc/pkg/repos"
 cat > "$CUSTOMDIR/usr/local/etc/pkg/repos/ohngea.conf" <<EOF
 ohngea: {

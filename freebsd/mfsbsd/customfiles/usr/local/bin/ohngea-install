@@ -3,8 +3,25 @@
 set -e
 
 DISK=${1:-}
+if [ "$DISK" = "auto" ]; then
+    DISK=""
+    for d in nda0 nvd0 ada0 da0 vtbd0; do
+        if [ -e "/dev/${d}" ]; then DISK=$d; break; fi
+    done
+    # Fallback via geom
+    if [ -z "$DISK" ]; then
+        DISK=$(geom disk list 2>&1 | grep "Geom name:" | head -1 | awk '{print $3}')
+    fi
+    if [ -z "$DISK" ] || [ ! -e "/dev/${DISK}" ]; then
+        echo "No disk found for auto-install. Available:" >&2
+        geom disk list 2>&1 | grep "Geom name" || ls /dev/ada* /dev/da* /dev/nvd* /dev/vtbd* 2>&1 | head -20
+        echo "Manual: ohngea-install <disk>" >&2
+        exit 1
+    fi
+    echo "Auto-detected disk: ${DISK}"
+fi
 if [ -z "$DISK" ]; then
-    echo "Usage: ohngea-install <disk> (e.g., ada0, da0, nvd0, vtbd0)" >&2
+    echo "Usage: ohngea-install <disk|auto> (e.g., ada0, da0, nvd0, vtbd0)" >&2
     echo "Available disks:" >&2
     geom disk list 2>/dev/null | grep "Geom name" || ls /dev/ada* /dev/da* /dev/nvd* /dev/vtbd* 2>/dev/null || true
     exit 1

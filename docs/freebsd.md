@@ -225,7 +225,7 @@ Local staging without poudriere:
 
 ## Validation status
 
-> End-to-end call-loop validation (sofia/RTP/CDR on live builder) is pending Task 4 — this doc claims no E2E results. The turnkey flow below (`pkg add` + `ohngea_init` + `ohngea-url`) is per port/files evidence only.
+E2E proven on the live builder (192.168.100.100) — see `freebsd/VALIDATION_REPORT_RUST_A.md` (Task 4): REGISTER 200 OK ×2, answered call + BYE, channels 0 at end, CDR NORMAL_CLEARING, plus nginx UI + API health.
 
 ## Troubleshooting
 
