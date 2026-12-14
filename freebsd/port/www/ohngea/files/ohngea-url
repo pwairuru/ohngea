@@ -1,6 +1,7 @@
 #!/bin/sh
 # ohngea-url — show Ohngea URL like FreePBX
 # Usage: ohngea-url
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 
 IP=$(ifconfig em0 2>&1 | grep "inet " | awk '{print $2}' | head -1)
 if [ -z "$IP" ]; then

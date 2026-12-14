@@ -23,6 +23,8 @@ procname="%%PREFIX%%/bin/ongeapbx-api"
 # NOTE: ongeapbx-api binds 0.0.0.0:${PORT} itself and migrates on boot
 # (SeaORM Migrator up); ohngea_host is kept for helper health polls.
 ohngea_precmd() {
+    # rc.subr PATH lacks /usr/local — env helpers live there.
+    export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
     install -d -o ${ohngea_user} -g ${ohngea_user} -m 755 /var/run /var/log/ohngea
     if [ -f "${ohngea_env_file}" ]; then
         set -a

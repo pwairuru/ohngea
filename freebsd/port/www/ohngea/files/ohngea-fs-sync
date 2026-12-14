@@ -32,6 +32,7 @@
 #   FS_DIR           FreeSWITCH conf dir (default /usr/local/etc/freeswitch)
 
 set -u
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 
 : "${OHNGEA_ENV_FILE:=/usr/local/etc/ohngea/ohngea.env}"
 : "${OHNGEA_API:=http://127.0.0.1:8000}"

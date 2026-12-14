@@ -28,6 +28,8 @@ json_escape() {
 }
 
 ohngea_init_start() {
+    # rc.subr PATH lacks /usr/local — every helper binary lives there.
+    export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
     # Idempotence: never rerun once done. Existing strong secrets are kept;
     # leftover factory placeholders are still rotated (never kept by design).
     if [ -f /var/db/ohngea/.init_done ]; then
@@ -36,6 +38,11 @@ ohngea_init_start() {
     fi
 
     echo "== Ohngea first-boot init =="
+
+    # 0) service user first (pkg-create path has no ports-framework
+    # adduser; idempotent — every later chown/sudo -u depends on it).
+    pw groupadd ohngea 2>/dev/null || true
+    pw useradd -n ohngea -g ohngea -s /usr/sbin/nologin -d /nonexistent -c "Ohngea PBX" 2>/dev/null || true
 
     # 1) env first (role creation below needs the final DB password):
     # create from sample only when missing, then rotate any leftover
@@ -69,6 +76,12 @@ ohngea_init_start() {
     # ohngea-fs-sync both read this file).
     # Database password: fresh value for the placeholder, kept in sync with
     # DATABASE_URL (which carries the same credential, not a reference).
+    # Legacy scheme (Python era): the binary tolerates it, but psql-based
+    # helpers do not — normalize once, in place.
+    if grep -q "^DATABASE_URL=postgresql+asyncpg://" "${ohngea_env_file}" 2>/dev/null; then
+        sed -i '' "s|^DATABASE_URL=postgresql+asyncpg://|DATABASE_URL=postgresql://|" "${ohngea_env_file}" 2>/dev/null || sed -i "s|^DATABASE_URL=postgresql+asyncpg://|DATABASE_URL=postgresql://|" "${ohngea_env_file}"
+        echo "Normalized DATABASE_URL scheme to postgresql://"
+    fi
     if grep -q "^POSTGRES_PASSWORD=CHANGE_ME$" "${ohngea_env_file}" 2>/dev/null; then
         DB_PW=$(openssl rand -hex 24)
         sed -i '' "s/^POSTGRES_PASSWORD=CHANGE_ME$/POSTGRES_PASSWORD=${DB_PW}/" "${ohngea_env_file}" 2>/dev/null || sed -i "s/^POSTGRES_PASSWORD=CHANGE_ME$/POSTGRES_PASSWORD=${DB_PW}/" "${ohngea_env_file}"
@@ -206,6 +219,10 @@ ohngea_init_start() {
     fi
 
     # 7) start remaining services (single ohngea service only).
+    # Persist enables so a reboot brings the whole stack back (turnkey).
+    for _svc in postgresql nginx freeswitch ohngea; do
+        sysrc "${_svc}_enable=YES" 2>&1 | head -2
+    done
     service freeswitch start 2>&1 | tail -10 || true
     service nginx start 2>&1 | tail -10 || service nginx restart 2>&1 | tail -10 || true
 

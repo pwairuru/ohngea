@@ -3,6 +3,7 @@
 # Usage: ohngea-setup [init|migrate|gen-secret|check]
 
 set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 
 ETCDIR=${ETCDIR:-/usr/local/etc/ohngea}
 ENV_FILE=${ENV_FILE:-${ETCDIR}/ohngea.env}
