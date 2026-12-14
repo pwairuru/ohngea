@@ -164,6 +164,7 @@ ohngea_init_start() {
         ohngea_init_password=$(openssl rand -hex 12)
     fi
     BOOTSTRAP_OK=1
+    BOOTSTRAP_CREATED=0
     # A failed status fetch must abort, not fall through to the "already
     # bootstrapped" branch (which would write sentinel/url.txt unproven).
     _bstat=$(fetch -o - http://127.0.0.1:8000/api/v1/domains/bootstrap/status 2>&1) || {
@@ -179,7 +180,8 @@ ohngea_init_start() {
         RESP=$(printf 'POST /api/v1/domains/bootstrap HTTP/1.0\r\nHost: 127.0.0.1:8000\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#BODY}" "${BODY}" | nc -w 10 127.0.0.1 8000 2>&1 | head -1)
         echo "bootstrap: ${RESP}"
         case "${RESP}" in
-            *" 201 "*|*" 409 "*) echo "bootstrap ok" ;;
+            *" 201 "*) echo "bootstrap ok"; BOOTSTRAP_CREATED=1 ;;
+            *" 409 "*) echo "bootstrap ok (domain exists; password unchanged)" ;;
             *) echo "bootstrap failed: ${RESP}" >&2; BOOTSTRAP_OK=0 ;;
         esac
     else
@@ -385,9 +387,19 @@ ohngea_init_start() {
     fi
     echo "Ohngea PBX ready at ${URL} (admin password in /var/db/ohngea/url.txt)" > /etc/motd.ohngea 2>&1 | head -5
     cat /etc/motd.ohngea >> /etc/motd 2>&1 | head -5
-    echo "${URL} admin ${ohngea_init_password}" > /var/db/ohngea/url.txt
-    chmod 600 /var/db/ohngea/url.txt 2>&1 | head -5
-    chown ohngea:ohngea /var/db/ohngea/url.txt 2>&1 | head -5
+    # url.txt carries the generated admin password on first bootstrap only:
+    # a 409/skipped bootstrap leaves the password unchanged, so an existing
+    # url.txt is kept verbatim (rewriting it would record a password that
+    # was never set).
+    if [ "${BOOTSTRAP_CREATED}" = "1" ] || [ ! -f /var/db/ohngea/url.txt ]; then
+        if [ "${BOOTSTRAP_CREATED}" = "1" ]; then
+            echo "${URL} admin ${ohngea_init_password}" > /var/db/ohngea/url.txt
+        else
+            echo "${URL} admin (password unchanged — pre-existing domain)" > /var/db/ohngea/url.txt
+        fi
+        chmod 600 /var/db/ohngea/url.txt 2>&1 | head -5
+        chown ohngea:ohngea /var/db/ohngea/url.txt 2>&1 | head -5
+    fi
     touch /var/db/ohngea/.init_done
     chown ohngea:ohngea /var/db/ohngea/.init_done 2>&1 | head -5
     umask 022
