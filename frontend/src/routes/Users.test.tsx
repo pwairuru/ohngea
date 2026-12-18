@@ -33,6 +33,9 @@ describe("Users", () => {
       expect.objectContaining({ method: "POST" })
     ));
     const postCall = (apiFetch as any).mock.calls.find((c: any[]) => c[0] === "/users/import");
-    expect(JSON.parse(postCall[1].body).csv).toContain("username,email,password");
+    const csv = JSON.parse(postCall[1].body).csv;
+    expect(csv).toContain("username,email,password");
+    expect(csv).toContain("alice,alice@example.com,");
+    expect(csv).not.toContain("Secret123");
   });
 });

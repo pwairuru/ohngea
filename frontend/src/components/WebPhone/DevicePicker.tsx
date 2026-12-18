@@ -62,13 +62,13 @@ export function DevicePicker({onOutputChange, onInputChange}:{onOutputChange?:(v
 
   return (
     <div data-testid="device-picker" className="flex flex-col gap-2">
-      <label className="text-sm font-medium">Microphone</label>
-      <select data-testid="device-input-select" value={inputId} onChange={handleInputChange} className="border rounded px-3 py-2 text-sm min-h-[44px]">
+      <label className="text-sm font-medium text-foreground">Microphone</label>
+      <select data-testid="device-input-select" value={inputId} onChange={handleInputChange} className="border border-input bg-background text-foreground rounded-md px-3 py-2 text-sm min-h-[44px] ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <option value="">Default</option>
         {inputs.map(d=> <option key={d.deviceId} value={d.deviceId}>{d.label || `Mic ${d.deviceId.slice(0,5)}`}</option>)}
       </select>
-      <label className="text-sm font-medium">Speaker</label>
-      <select data-testid="device-output-select" value={outputId} onChange={handleOutputChange} className="border rounded px-3 py-2 text-sm min-h-[44px]">
+      <label className="text-sm font-medium text-foreground">Speaker</label>
+      <select data-testid="device-output-select" value={outputId} onChange={handleOutputChange} className="border border-input bg-background text-foreground rounded-md px-3 py-2 text-sm min-h-[44px] ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <option value="">Default</option>
         {outputs.map(d=> <option key={d.deviceId} value={d.deviceId}>{d.label || `Speaker ${d.deviceId.slice(0,5)}`}</option>)}
       </select>

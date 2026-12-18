@@ -78,9 +78,12 @@ test.describe("parity gaps: exception areas", () => {
     await page.goto("/contacts");
     await expect(page.getByRole("heading", { name: "Contacts" }).first()).toBeVisible();
     await page.getByPlaceholder(/Search/i).fill(cname);
-    const row = page.locator("tr", { hasText: cname });
-    await expect(row).toBeVisible({ timeout: 15000 });
-    await row.locator('button[aria-label="Edit"]').click();
+    // DataTable renders a desktop table (hidden < md) and mobile cards
+    // (visible on phones); pick the visible representation for this viewport.
+    await expect(
+      page.getByText(cname).filter({ visible: true }).first()
+    ).toBeVisible({ timeout: 15000 });
+    await page.locator('button[aria-label="Edit"]').filter({ visible: true }).first().click();
     await expect(page.getByText("Edit Contact")).toBeVisible();
 
     // phones child
@@ -126,9 +129,11 @@ test.describe("parity gaps: exception areas", () => {
     );
     await page.click('button:has-text("Create")');
     await waitCreate;
-    await expect(page.getByText("e2e-soft").first()).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText("e2e-soft").filter({ visible: true }).first()
+    ).toBeVisible({ timeout: 15000 });
     page.on("dialog", async (d) => await d.accept());
-    await page.locator('button[aria-label="Delete"]').first().click();
+    await page.locator('button[aria-label="Delete"]').filter({ visible: true }).first().click();
   });
 
   test("databases page CRUD", async ({ page }) => {
@@ -146,7 +151,9 @@ test.describe("parity gaps: exception areas", () => {
     );
     await page.click('button:has-text("Create")');
     await waitCreate;
-    await expect(page.getByText("e2e-db").first()).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText("e2e-db").filter({ visible: true }).first()
+    ).toBeVisible({ timeout: 15000 });
   });
 
   test("menu_items page CRUD", async ({ page }) => {
@@ -163,7 +170,9 @@ test.describe("parity gaps: exception areas", () => {
     );
     await page.click('button:has-text("Create")');
     await waitCreate;
-    await expect(page.getByText("E2E Item").first()).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText("E2E Item").filter({ visible: true }).first()
+    ).toBeVisible({ timeout: 15000 });
   });
 
   test("notifications page renders PHP blob field", async ({ page }) => {

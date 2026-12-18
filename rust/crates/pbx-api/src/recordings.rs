@@ -1,11 +1,18 @@
 //! Recordings router — mirrors `app/recordings` + `app/call_recordings`.
 //!
-//! Order: models → schemas → handlers → xml (S3 stub note).
+//! Order: models → schemas → handlers → xml.
 //!
-//! Storage backend is S3 (`recordings/{domain_id}/...` per models.py).
-//! `GET /presign` returns a documented stub URL (no S3 calls in tests).
+//! Playback serves stored `recording_base64` bytes or local files rooted at
+//! `RECORDINGS_DIR` (default `/var/lib/freeswitch/storage/recordings`).
+//! `GET /presign` returns the authenticated local playback URL (no fake
+//! `s3://` stub URLs and no S3 SDK calls).
 
-use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
+use axum::{
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Extension, Json, Router,
+};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 
@@ -38,6 +45,24 @@ struct RecordingCreate {
 }
 
 // ---- handlers ----
+#[derive(Debug, Default, Deserialize)]
+struct PlaybackQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+fn wants_download(q: &PlaybackQuery) -> bool {
+    q.download
+        .as_deref()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 #[tracing::instrument(skip(payload))]
 async fn create_rec(
     Extension(claims): Extension<pbx_core::auth::Claims>,
@@ -153,14 +178,19 @@ async fn presign_rec(
         .await
         .unwrap_or(None);
     match row {
-        Some(r) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "recording_uuid": r.recording_uuid,
-                "url": format!("s3://stub-bucket/{}", r.file_path),
-            })),
-        )
-            .into_response(),
+        Some(r) => {
+            let playback_url = format!("/api/v1/recordings/{}/playback", r.recording_uuid);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "recording_uuid": r.recording_uuid,
+                    "url": playback_url.clone(),
+                    "playback_url": playback_url,
+                    "storage_backend": r.storage_backend,
+                })),
+            )
+                .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -221,10 +251,13 @@ async fn get_rec(
     }
 }
 
-async fn playback_rec(
-    Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> impl IntoResponse {
+async fn serve_recording(
+    claims: pbx_core::auth::Claims,
+    id: String,
+    force_download: bool,
+    q: PlaybackQuery,
+    req_headers: HeaderMap,
+) -> axum::response::Response {
     if let Some((s, j)) =
         crate::tenant::deny_if_missing_any(&claims, &["recording_view", "call_recording_view"])
     {
@@ -232,22 +265,64 @@ async fn playback_rec(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    match rec_or_404(db, domain, &id).await {
-        Some(r) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "recording_uuid": r.recording_uuid,
-                "file_path": r.file_path,
-                "playback_url": format!("/api/v1/recordings/{}/playback", r.recording_uuid),
-            })),
-        )
-            .into_response(),
-        None => (
+    let Some(r) = rec_or_404(db, domain, &id).await else {
+        return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
         )
-            .into_response(),
-    }
+            .into_response();
+    };
+    let Some(bytes) = crate::media::resolve_media_bytes(
+        r.recording_base64.as_deref(),
+        Some(r.file_path.as_str()),
+        "RECORDINGS_DIR",
+        crate::media::DEFAULT_RECORDINGS_ROOT,
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Recording media not found"})),
+        )
+            .into_response();
+    };
+    let filename = std::path::Path::new(r.file_path.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let n = r.name.trim();
+            if n.is_empty() {
+                None
+            } else {
+                Some(n.to_owned())
+            }
+        })
+        .unwrap_or_else(|| "recording.wav".to_owned());
+    let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    crate::media::audio_response(
+        bytes,
+        Some(&filename),
+        force_download || wants_download(&q),
+        range,
+    )
+}
+
+async fn playback_rec(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_recording(claims, id, false, q, headers).await
+}
+
+async fn download_rec(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_recording(claims, id, true, q, headers).await
 }
 
 #[tracing::instrument(skip(payload), fields(id = %id))]
@@ -369,6 +444,10 @@ pub fn recordings_router() -> Router {
         .route(
             "/api/v1/recordings/{id}/playback",
             axum::routing::get(playback_rec),
+        )
+        .route(
+            "/api/v1/recordings/{id}/download",
+            axum::routing::get(download_rec),
         )
         .route(
             "/api/v1/recordings/{id}/presign",

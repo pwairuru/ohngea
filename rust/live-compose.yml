@@ -23,12 +23,13 @@
 # `../docker/...` (unlike the multi-file overlays, which resolve against
 # the FIRST -f file's directory).
 #
-# Ports (host): `rust-api` maps `${RUST_API_PORT:-8001}:8000` (host 8001
-# avoids any collision; the container keeps serving :8000 for FS
-# xml_curl/CDR). FreeSWITCH ESL maps `8022:8021` (host 8022): in-container
-# ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT`), host runners point at
-# `127.0.0.1:8022`. SIP/RTP mirror the e2e convention (`5060/udp`,
-# `16384-16386/udp`).
+# Ports (host): `rust-api` maps `127.0.0.1:${RUST_API_PORT:-8001}:8000`
+# (loopback-only; host 8001 avoids any collision; the container keeps
+# serving :8000 for FS xml_curl/CDR). FreeSWITCH ESL maps
+# `127.0.0.1:8022:8021` (host 8022, loopback-only): in-container ESL is
+# `freeswitch:8021` (`FS_ESL_HOST/PORT`), host runners point at
+# `127.0.0.1:8022`. SIP/RTP stay on the LAN (`5060/udp`,
+# `16384-17384/udp`).
 #
 # Env (12-factor):
 # - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD` (required,
@@ -50,7 +51,9 @@
 
 services:
   db:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ohngea
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong random value}"
@@ -78,10 +81,13 @@ services:
           # (`gateway-url http://api:8000/...`, CDR `http://...@api:8000/...`)
           # reaches this service with no retargeting.
           - api
+    security_opt:
+      - no-new-privileges:true
     ports:
       # Host port follows $RUST_API_PORT (default 8001): the container keeps
-      # serving :8000 for FS xml_curl/CDR.
-      - "${RUST_API_PORT:-8001}:8000"
+      # serving :8000 for FS xml_curl/CDR. Loopback-only: the edge proxies
+      # same-origin traffic; host tests/operators use 127.0.0.1.
+      - "127.0.0.1:${RUST_API_PORT:-8001}:8000"
     environment:
       # RULING: sqlx scheme — postgresql:// (NOT postgresql+asyncpg://, which
       # is a Python/SQLAlchemy scheme). pbx-api still normalizes legacy
@@ -118,16 +124,30 @@ services:
     # rust/docker-compose.fs.yml.
     image: safarov/freeswitch:latest@sha256:b31c743f4c911a19687c61e3214968f2a24f93f9d3d667cc26284192e158ffc6
     command: ["freeswitch", "-nonat", "-nf"]
+    security_opt:
+      - no-new-privileges:true
     environment:
       LAN_IP: ${LAN_IP:-192.168.100.82}
+      FS_ESL_PASSWORD: "${FS_ESL_PASSWORD:?set FS_ESL_PASSWORD to match event_socket.conf.xml}"
+    healthcheck:
+      # Image default runs passwordless fs_cli, which fails now that
+      # event_socket carries the rotated strong password (creds overlay).
+      test: ["CMD-SHELL", "fs_cli -p $$FS_ESL_PASSWORD -x status || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     volumes:
       # Root-relative (parent of this file's directory): single-file
       # `docker compose -f rust/live-compose.yml` resolves against `rust/`.
       - ../docker/freeswitch/conf:/etc/freeswitch
     ports:
+      # SIP stays on the LAN for phones; ESL is loopback-only for host runners.
       - "5060:5060/udp"
-      - "8022:8021"
-      - "16384-16386:16384-16386/udp"
+      - "127.0.0.1:8022:8021"
+      # RTP must cover switch.conf.xml rtp-start/end-port (16384-17384):
+      # each audio leg consumes an even FS-side port (+RTCP), so ~500 calls.
+      - "16384-17384:16384-17384/udp"
     depends_on:
       rust-api:
         condition: service_started
@@ -143,6 +163,8 @@ services:
     # Community sipp build (3.5.1), pinned 2026-12-12. Scenarios live in
     # `./tests/sipp/` (bind mount — no image rebuild to tweak them).
     image: ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       freeswitch:
         condition: service_started

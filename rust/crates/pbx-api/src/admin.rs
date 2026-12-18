@@ -603,6 +603,94 @@ async fn get_call_rec(
     }
 }
 
+#[tracing::instrument(skip(payload), fields(id = %id))]
+async fn patch_call_rec(
+    Extension(claims): Extension<Claims>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let payload = crate::alias::normalize(payload);
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "recording_edit",
+            "call_recording_edit",
+            "recording_add",
+            "call_recording_add",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    if !payload.is_object() {
+        return unprocessable("invalid body").into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::domain(&claims);
+    let Some(r) = call_recordings::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap_or(None)
+    else {
+        tracing::warn!("call rec not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    if r.domain_id != domain {
+        tracing::warn!("call rec not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
+    let mut am: call_recordings::ActiveModel = r.into();
+    let mut touched = false;
+    for (field, aliases) in [
+        ("cdr_uuid", &["cdr_uuid"][..]),
+        ("recording_path", &["recording_path", "path"][..]),
+        ("recording_name", &["recording_name", "name"][..]),
+    ] {
+        let mut found: Option<(String, &Value)> = None;
+        for alias in aliases {
+            if let Some(v) = payload.get(*alias) {
+                found = Some(((*alias).to_owned(), v));
+                break;
+            }
+        }
+        let Some((key, v)) = found else { continue };
+        let next = if v.is_null() {
+            None
+        } else if let Some(st) = v.as_str() {
+            Some(st.to_owned())
+        } else {
+            return unprocessable(&format!("invalid {key}")).into_response();
+        };
+        match field {
+            "cdr_uuid" => am.cdr_uuid = Set(next),
+            "recording_path" => am.recording_path = Set(next),
+            _ => am.recording_name = Set(next),
+        }
+        touched = true;
+    }
+    if !touched {
+        return unprocessable("invalid body").into_response();
+    }
+    match am.update(db).await {
+        Ok(r) => (StatusCode::OK, Json(ser_call_rec(&r))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "call rec update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[tracing::instrument(fields(id = %id))]
 async fn delete_call_rec(
     Extension(claims): Extension<Claims>,
@@ -688,11 +776,13 @@ pub(crate) fn flow_spec(
     enabled: bool,
     description: Option<String>,
 ) -> crate::ring_groups::AppDialplan {
-    use crate::ring_groups::{fanout_action, FanoutCondition};
+    use crate::ring_groups::{fanout_action, fanout_escape, FanoutCondition};
     let ext = flow_regex_escape(extension);
+    let ext_xml = fanout_escape(&ext);
+    let flow_uuid_xml = fanout_escape(flow_uuid);
     let mut xml = format!(
         "<extension name=\"{}\" continue=\"\" uuid=\"{}\">\n",
-        crate::ring_groups::fanout_escape(name),
+        fanout_escape(name),
         dialplan_uuid,
     );
     let mut conditions = Vec::new();
@@ -702,8 +792,9 @@ pub(crate) fn flow_spec(
         if !feature.starts_with("flow+") {
             feature = format!("(?:flow\\+)?{feature}");
         }
+        let feature_xml = fanout_escape(&feature);
         xml.push_str(&format!(
-            "\t<condition field=\"destination_number\" expression=\"^{feature}$\" break=\"on-true\">\n\t\t<action application=\"answer\" data=\"\"/>\n\t\t<action application=\"sleep\" data=\"200\"/>\n\t\t<action application=\"set\" data=\"feature_code=true\"/>\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n",
+            "\t<condition field=\"destination_number\" expression=\"^{feature_xml}$\" break=\"on-true\">\n\t\t<action application=\"answer\" data=\"\"/>\n\t\t<action application=\"sleep\" data=\"200\"/>\n\t\t<action application=\"set\" data=\"feature_code=true\"/>\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid_xml}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n",
         ));
         conditions.push(FanoutCondition {
             expression: format!("^{feature}$"),
@@ -719,7 +810,7 @@ pub(crate) fn flow_spec(
         });
     }
     xml.push_str(&format!(
-        "\t<condition field=\"destination_number\" expression=\"^{ext}$\">\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n</extension>\n",
+        "\t<condition field=\"destination_number\" expression=\"^{ext_xml}$\">\n\t\t<action application=\"set\" data=\"call_flow_uuid={flow_uuid_xml}\"/>\n\t\t<action application=\"lua\" data=\"call_flow.lua\"/>\n\t</condition>\n</extension>\n",
     ));
     conditions.push(FanoutCondition {
         expression: format!("^{ext}$"),
@@ -756,7 +847,7 @@ pub(crate) async fn sync_flow_dialplan(
 /// Delete the linked flow `dialplans` row + invalidate + `reloadxml`.
 pub(crate) async fn delete_flow_dialplan(
     db: &sea_orm::DatabaseConnection,
-    domain: uuid::Uuid,
+    domain: Option<uuid::Uuid>,
     id: uuid::Uuid,
 ) {
     crate::ring_groups::delete_app_dialplan(db, domain, id).await;
@@ -785,10 +876,19 @@ async fn create_call_flow(
     let domain = tenant_domain(db, &claims).await;
     let now = crate::routing_db::now();
     // PHP mints the dialplan row alongside the flow (`dialplan_uuid`
-    // passthrough when the client supplies one).
-    let dp_id = s(&payload, &["dialplan_uuid"])
-        .and_then(|v| v.parse::<uuid::Uuid>().ok())
-        .unwrap_or_else(uuid::Uuid::now_v7);
+    // passthrough only for an owned/free UUID).
+    let supplied_dp = s(&payload, &["dialplan_uuid"]);
+    let dp_id = match crate::ring_groups::resolve_supplied_dialplan(
+        db,
+        Some(domain),
+        supplied_dp.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => uuid::Uuid::now_v7(),
+        Err(e) => return e.into_response(),
+    };
     let flow_id = uuid::Uuid::now_v7();
     let context = s(&payload, &["call_flow_context"]).unwrap_or_else(|| "public".to_owned());
     let am = call_flows::ActiveModel {
@@ -954,6 +1054,17 @@ async fn patch_call_flow(
     {
         am.call_flow_enabled = Set(b(&payload, &["call_flow_enabled", "enabled"], true));
     }
+    if payload.get("dialplan_uuid").is_some() {
+        if let Some(raw) = payload.get("dialplan_uuid").and_then(|v| v.as_str()) {
+            match crate::ring_groups::resolve_supplied_dialplan(db, Some(domain), Some(raw)).await {
+                Ok(Some(id)) => am.dialplan_uuid = Set(Some(id)),
+                Ok(None) => am.dialplan_uuid = Set(None),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            am.dialplan_uuid = Set(None);
+        }
+    }
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
         Ok(r) => {
@@ -971,11 +1082,12 @@ async fn patch_call_flow(
             );
             if let Err(e) = sync_flow_dialplan(db, Some(domain), dp_id, &spec).await {
                 tracing::error!(error = %e, "call flow update failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": e})),
-                )
-                    .into_response();
+                let status = if e.contains("not found for tenant") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return (status, Json(serde_json::json!({"detail": e}))).into_response();
             }
             // Persist the minted link for legacy rows that had none.
             if r.dialplan_uuid.is_none() {
@@ -1019,10 +1131,11 @@ async fn delete_call_flow(
     {
         Some(r) if r.domain_id == Some(domain) => {
             let dp_link = r.dialplan_uuid;
+            let dp_domain = r.domain_id;
             let am: call_flows::ActiveModel = r.into();
             let _ = am.delete(db).await;
             if let Some(dp) = dp_link {
-                delete_flow_dialplan(db, domain, dp).await;
+                delete_flow_dialplan(db, dp_domain, dp).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -1115,7 +1228,9 @@ pub fn admin_router() -> Router {
         )
         .route(
             "/api/v1/call_recordings/{id}",
-            axum::routing::get(get_call_rec).delete(delete_call_rec),
+            axum::routing::get(get_call_rec)
+                .patch(patch_call_rec)
+                .delete(delete_call_rec),
         )
         .route(
             "/api/v1/call_flows",
@@ -1140,4 +1255,30 @@ pub fn admin_router() -> Router {
             axum::routing::get(list_webrtc_hyphen),
         )
         .layer(axum::middleware::from_fn(crate::require_tenant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flow_spec, FLOW_APP_UUID};
+
+    #[test]
+    fn flow_spec_escapes_xml_attributes() {
+        let id = uuid::Uuid::now_v7();
+        let spec = flow_spec(
+            "n\"<x>",
+            "6&10<1>",
+            Some("feat\"<y>"),
+            "flow-uuid",
+            &id,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(spec.app_uuid, FLOW_APP_UUID);
+        let xml = spec.xml;
+        assert!(!xml.contains("<x>") && !xml.contains("<y>"));
+        assert!(xml.contains("n&quot;&lt;x&gt;"));
+        assert!(xml.contains("6&amp;10&lt;1&gt;"));
+        assert!(xml.contains("feat&quot;&lt;y&gt;"));
+    }
 }

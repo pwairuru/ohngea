@@ -32,6 +32,82 @@ fn client() -> RealEs {
     RealEs::from_env()
 }
 
+/// Normalize the `from` leg to the extension/user part used for fraud-policy
+/// and tenant-ownership lookups (`user/1001@domain` → `1001`).
+fn originate_user(from: &str) -> &str {
+    from.split('@')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("sip:")
+        .trim_start_matches("user/")
+        .trim()
+}
+
+/// True only for the superadmin bypass (`superadmin` or `*`).
+fn is_superadmin(claims: &pbx_core::auth::Claims) -> bool {
+    crate::tenant::has_permission(claims, "superadmin")
+}
+
+/// Reject a caller-supplied `domain` naming another tenant's `domains` row,
+/// and reject a `from` extension owned by another tenant (when the caller
+/// owns none with that number). Unknown domains/caller IDs (external numbers
+/// with no extension row) fail open so outbound caller IDs keep working.
+async fn cross_tenant_originate_reason(
+    claims: &pbx_core::auth::Claims,
+    from: &str,
+    explicit_domain: Option<&str>,
+) -> Option<&'static str> {
+    if is_superadmin(claims) {
+        return None;
+    }
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let tenant_id = crate::routing_db::domain(claims);
+    let db = crate::routing_db::conn().await;
+    if let Some(d) = explicit_domain {
+        // DNS names are case-insensitive: match a domains row regardless of
+        // case so `VICTIM.EXAMPLE.COM` cannot bypass the tenant check.
+        let rows = pbx_db::entities::domains::Entity::find()
+            .all(db)
+            .await
+            .unwrap_or_default();
+        if rows
+            .iter()
+            .any(|r| r.domain_name.eq_ignore_ascii_case(d) && r.domain_id != tenant_id)
+        {
+            return Some("cross-tenant domain not permitted");
+        }
+    }
+    let user = originate_user(from);
+    if !user.is_empty() {
+        let owned = pbx_db::entities::extensions::Entity::find()
+            .filter(pbx_db::entities::extensions::Column::DomainId.eq(tenant_id))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(pbx_db::entities::extensions::Column::Extension.eq(user.to_owned()))
+                    .add(pbx_db::entities::extensions::Column::NumberAlias.eq(user.to_owned())),
+            )
+            .one(db)
+            .await
+            .unwrap_or(None);
+        if owned.is_none() {
+            let foreign = pbx_db::entities::extensions::Entity::find()
+                .filter(
+                    sea_orm::Condition::any()
+                        .add(pbx_db::entities::extensions::Column::Extension.eq(user.to_owned()))
+                        .add(pbx_db::entities::extensions::Column::NumberAlias.eq(user.to_owned())),
+                )
+                .one(db)
+                .await
+                .unwrap_or(None);
+            if foreign.is_some() {
+                return Some("cross-tenant extension not permitted");
+            }
+        }
+    }
+    None
+}
+
 /// Tenant domain name for originate legs (PHP `$_SESSION['domain_name']`
 /// parity): `domains.domain_name` for the caller's tenant, falling back to
 /// the claims display name (`default` in tests) when no row exists.
@@ -50,15 +126,7 @@ async fn tenant_domain_name(claims: &pbx_core::auth::Claims) -> String {
 /// Unknown extension → empty policy → fail open (today's routing,
 /// byte-identical).
 async fn fraud_policy_for(claims: &pbx_core::auth::Claims, from: &str) -> FraudPolicy {
-    let user = from
-        .split('@')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_start_matches("sip:")
-        .trim_start_matches("user/")
-        .trim()
-        .to_owned();
+    let user = originate_user(from).to_owned();
     if user.is_empty() {
         return FraudPolicy::default();
     }
@@ -208,6 +276,12 @@ async fn originate(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     Json(payload): Json<OriginateReq>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["operator_panel_originate", "event_channel_originate"],
+    ) {
+        return (s, j);
+    }
     if payload.from.trim().is_empty() || payload.to.trim().is_empty() {
         tracing::warn!("call originate rejected: from/to required");
         return (
@@ -220,6 +294,27 @@ async fn originate(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Cross-tenant spoofing guard: explicit domain must not name another
+    // tenant's domains row, and `from` must not borrow another tenant's
+    // extension number. Fail-open when no row exists (legacy label/external
+    // caller-ID cases).
+    if let Some(reason) =
+        cross_tenant_originate_reason(&claims, payload.from.trim(), explicit).await
+    {
+        tracing::warn!(
+            method = "POST",
+            path = "/api/v1/calls/originate",
+            status = 403,
+            from = payload.from.trim(),
+            domain = explicit.unwrap_or(""),
+            reason,
+            "originate rejected: cross-tenant spoof"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"detail": reason})),
+        );
+    }
     // Tenant name is resolved unconditionally now: the cap counts usage in
     // BOTH the effective domain and the caller-tenant domain (max), so a
     // foreign `domain` param cannot dodge the caller's own cap.

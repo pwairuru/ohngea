@@ -6,7 +6,9 @@
 //! Tenant-guarded; list envelope {data,total}.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
 
 // ---- models ----
 use pbx_db::entities::{
@@ -118,29 +120,141 @@ async fn create_contact(
 
 async fn list_contacts(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(show_q): axum::extract::Query<crate::ShowQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "contact_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
-    let show_all = crate::tenant::wants_all(&claims, show_q.show.as_deref(), "contact_all");
+    let show_all = lq.wants_all(&claims, "contact_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
-        Err(_) => return Json(serde_json::json!({"data": [], "total": 0})).into_response(),
+        Err(_) => {
+            return (
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/contacts",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
+                Json(crate::paged_body(
+                    Vec::<serde_json::Value>::new(),
+                    0,
+                    page,
+                    per_page,
+                )),
+            )
+                .into_response();
+        }
     };
     if show_all {
         crate::routing_db::set_tenant_all(&txn).await;
     }
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    use contacts::Column as CtCol;
     let mut sel = contacts::Entity::find();
     if !show_all {
-        sel = sel.filter(contacts::Column::DomainId.eq(domain));
+        sel = sel.filter(CtCol::DomainId.eq(domain));
     }
-    let rows = sel.all(&txn).await.unwrap_or_default();
-    let total = rows.len();
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                CtCol::Name,
+                CtCol::Number,
+                CtCol::Email,
+                CtCol::Organization,
+                CtCol::ContactOrganization,
+                CtCol::ContactType,
+                CtCol::ContactNamePrefix,
+                CtCol::ContactNameGiven,
+                CtCol::ContactNameMiddle,
+                CtCol::ContactNameFamily,
+                CtCol::ContactNameSuffix,
+                CtCol::ContactNickname,
+                CtCol::ContactTitle,
+                CtCol::ContactRole,
+                CtCol::ContactCategory,
+                CtCol::ContactNote,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::ci_equals;
+    let mut filter_condition = sea_orm::Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "name" => Some(ci_equals(CtCol::Name, value)),
+            "number" => Some(ci_equals(CtCol::Number, value)),
+            "email" => Some(ci_equals(CtCol::Email, value)),
+            "organization" | "contact_organization" => {
+                Some(ci_equals(CtCol::ContactOrganization, value))
+            }
+            "contact_type" | "type" => Some(ci_equals(CtCol::ContactType, value)),
+            "contact_name_given" => Some(ci_equals(CtCol::ContactNameGiven, value)),
+            "contact_name_family" => Some(ci_equals(CtCol::ContactNameFamily, value)),
+            "contact_nickname" | "nickname" => Some(ci_equals(CtCol::ContactNickname, value)),
+            "contact_title" | "title" => Some(ci_equals(CtCol::ContactTitle, value)),
+            "contact_role" | "role" => Some(ci_equals(CtCol::ContactRole, value)),
+            "contact_category" | "category" => Some(ci_equals(CtCol::ContactCategory, value)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| CtCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("name");
+    sel = match sort_key {
+        "number" => sel.order_by(CtCol::Number, order.clone()),
+        "email" => sel.order_by(CtCol::Email, order.clone()),
+        "organization" | "contact_organization" => {
+            sel.order_by(CtCol::ContactOrganization, order.clone())
+        }
+        "contact_type" | "type" => sel.order_by(CtCol::ContactType, order.clone()),
+        "contact_name_given" => sel.order_by(CtCol::ContactNameGiven, order.clone()),
+        "contact_name_family" => sel.order_by(CtCol::ContactNameFamily, order.clone()),
+        "contact_nickname" => sel.order_by(CtCol::ContactNickname, order.clone()),
+        "contact_title" => sel.order_by(CtCol::ContactTitle, order.clone()),
+        "contact_role" => sel.order_by(CtCol::ContactRole, order.clone()),
+        "contact_category" => sel.order_by(CtCol::ContactCategory, order.clone()),
+        "created_at" => sel.order_by(CtCol::CreatedAt, order.clone()),
+        "contact_uuid" => sel.order_by(CtCol::ContactUuid, order.clone()),
+        _ => sel.order_by(CtCol::Name, order.clone()),
+    };
+    if sort_key != "contact_uuid" {
+        sel = sel.order_by(CtCol::ContactUuid, order.clone());
+    }
+    let paginator = sel.paginate(&txn, per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser_contact).collect();
-    Json(serde_json::json!({"data": data, "total": total})).into_response()
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/contacts",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, page, per_page)),
+    )
+        .into_response()
 }
 
 async fn get_contact(
@@ -307,6 +421,62 @@ async fn delete_contact(
     {
         let nam: contact_notes::ActiveModel = n.into();
         let _ = nam.delete(db).await;
+    }
+    // Link-table children (FK -> contacts.contact_uuid): leaving any of these
+    // behind makes the parent delete fail with a foreign-key constraint error.
+    for a in contact_attachments::Entity::find()
+        .filter(contact_attachments::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_attachments::ActiveModel = a.into();
+        let _ = am.delete(db).await;
+    }
+    for g in contact_groups::Entity::find()
+        .filter(contact_groups::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_groups::ActiveModel = g.into();
+        let _ = am.delete(db).await;
+    }
+    for rel in contact_relations::Entity::find()
+        .filter(contact_relations::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_relations::ActiveModel = rel.into();
+        let _ = am.delete(db).await;
+    }
+    for s in contact_settings::Entity::find()
+        .filter(contact_settings::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_settings::ActiveModel = s.into();
+        let _ = am.delete(db).await;
+    }
+    for t in contact_times::Entity::find()
+        .filter(contact_times::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_times::ActiveModel = t.into();
+        let _ = am.delete(db).await;
+    }
+    for u in contact_users::Entity::find()
+        .filter(contact_users::Column::ContactUuid.eq(id))
+        .all(db)
+        .await
+        .unwrap_or_default()
+    {
+        let am: contact_users::ActiveModel = u.into();
+        let _ = am.delete(db).await;
     }
     let am: contacts::ActiveModel = r.into();
     match am.delete(db).await {

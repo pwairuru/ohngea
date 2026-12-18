@@ -34,6 +34,125 @@ fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+fn is_superadmin(claims: &pbx_core::auth::Claims) -> bool {
+    // `has_permission` treats both `superadmin` and `*` as bypass.
+    crate::tenant::has_permission(claims, "superadmin")
+}
+
+fn can_manage_global_groups(claims: &pbx_core::auth::Claims) -> bool {
+    is_superadmin(claims)
+        || crate::tenant::has_permission(claims, "group_all")
+        || crate::tenant::has_permission(claims, "group_global")
+}
+
+fn is_reserved_group_name(name: &str) -> bool {
+    matches!(name, "superadmin" | "*")
+}
+
+fn is_reserved_permission(name: &str) -> bool {
+    matches!(name, "superadmin" | "*")
+}
+
+fn group_error_response(err: (StatusCode, &'static str)) -> axum::response::Response {
+    (err.0, Json(serde_json::json!({"detail": err.1}))).into_response()
+}
+
+/// Ownership/privilege gate for group mutations that may target a global
+/// group (e.g. list/put permissions, toggle).
+fn group_mutation_error(
+    claims: &pbx_core::auth::Claims,
+    domain: uuid::Uuid,
+    g: &groups::Model,
+) -> Option<(StatusCode, &'static str)> {
+    match g.domain_id {
+        Some(d) if d == domain => None,
+        None if can_manage_global_groups(claims) => None,
+        None => Some((
+            StatusCode::FORBIDDEN,
+            "Global group requires superadmin/group_all",
+        )),
+        Some(_) => Some((StatusCode::NOT_FOUND, "Group not found")),
+    }
+}
+
+/// Membership changes: foreign groups are hidden; global groups require
+/// global-admin rights, and global *protected* groups (e.g. superadmin)
+/// require a full superadmin/`*` caller.
+fn group_membership_error(
+    claims: &pbx_core::auth::Claims,
+    domain: uuid::Uuid,
+    g: &groups::Model,
+) -> Option<(StatusCode, &'static str)> {
+    match g.domain_id {
+        Some(d) if d == domain => None,
+        Some(_) => Some((StatusCode::NOT_FOUND, "Group not found")),
+        None => {
+            if g.group_protected && !is_superadmin(claims) {
+                return Some((
+                    StatusCode::FORBIDDEN,
+                    "Global protected group requires superadmin",
+                ));
+            }
+            if !can_manage_global_groups(claims) {
+                return Some((
+                    StatusCode::FORBIDDEN,
+                    "Global group requires superadmin/group_all",
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// Patch/toggle gate: global or protected groups require global-admin rights.
+fn group_patch_error(
+    claims: &pbx_core::auth::Claims,
+    domain: uuid::Uuid,
+    g: &groups::Model,
+) -> Option<(StatusCode, &'static str)> {
+    match g.domain_id {
+        Some(d) if d == domain => {
+            if g.group_protected && !can_manage_global_groups(claims) {
+                return Some((
+                    StatusCode::FORBIDDEN,
+                    "Protected group requires elevated permission",
+                ));
+            }
+            None
+        }
+        None => {
+            if !can_manage_global_groups(claims) {
+                return Some((
+                    StatusCode::FORBIDDEN,
+                    "Global group requires superadmin/group_all",
+                ));
+            }
+            None
+        }
+        Some(_) => Some((StatusCode::NOT_FOUND, "Group not found")),
+    }
+}
+
+/// Delete gate: foreign groups hidden; global or protected groups deletable
+/// only by a full superadmin/`*` caller.
+fn group_delete_error(
+    claims: &pbx_core::auth::Claims,
+    domain: uuid::Uuid,
+    g: &groups::Model,
+) -> Option<(StatusCode, &'static str)> {
+    match g.domain_id {
+        Some(d) if d != domain => return Some((StatusCode::NOT_FOUND, "Group not found")),
+        _ => {}
+    }
+    if (g.domain_id.is_none() || g.group_protected) && !is_superadmin(claims) {
+        return Some((
+            StatusCode::FORBIDDEN,
+            "Global/protected group deletion requires superadmin",
+        ));
+    }
+    None
+}
+
 // ---- handlers ----
 #[tracing::instrument(skip(payload))]
 async fn create_group(
@@ -44,6 +163,13 @@ async fn create_group(
         return (s, j).into_response();
     }
     let name = payload.name.trim().to_lowercase();
+    if is_reserved_group_name(&name) && !is_superadmin(&claims) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"detail": "reserved group name"})),
+        )
+            .into_response();
+    }
     if !valid_name(&name) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -219,20 +345,26 @@ async fn assign_member(
         )
             .into_response();
     };
-    if g.domain_id.is_some() && g.domain_id != Some(domain) {
+    if let Some(err) = group_membership_error(&claims, domain, &g) {
         tracing::warn!("member not found");
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "group not found"})),
-        )
-            .into_response();
+        return group_error_response(err);
     }
     // user must exist in this tenant.
-    let u = users::Entity::find_by_id(payload.user_uuid)
+    let u = match users::Entity::find_by_id(payload.user_uuid)
         .filter(users::Column::DomainId.eq(domain))
         .one(db)
         .await
-        .unwrap_or(None);
+    {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!(error = %e, "member assign: user lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
     if u.is_none() {
         tracing::warn!("member not found");
         return (
@@ -241,14 +373,48 @@ async fn assign_member(
         )
             .into_response();
     }
-    let am = user_groups::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
-        user_uuid: Set(payload.user_uuid),
-        group_uuid: Set(id),
-        domain_id: Set(domain),
+    let existing = match user_groups::Entity::find()
+        .filter(user_groups::Column::GroupUuid.eq(id))
+        .filter(user_groups::Column::UserUuid.eq(payload.user_uuid))
+        .one(db)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "member assign: membership lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
     };
-    // idempotent-ish: duplicate assign → 200 with existing.
-    let _ = am.insert(db).await;
+    if existing.is_none() {
+        let am = user_groups::ActiveModel {
+            id: Set(uuid::Uuid::now_v7()),
+            user_uuid: Set(payload.user_uuid),
+            group_uuid: Set(id),
+            domain_id: Set(domain),
+        };
+        if let Err(e) = am.insert(db).await {
+            // Idempotent duplicate race: if the row now exists treat as success.
+            let exists = user_groups::Entity::find()
+                .filter(user_groups::Column::GroupUuid.eq(id))
+                .filter(user_groups::Column::UserUuid.eq(payload.user_uuid))
+                .one(db)
+                .await
+                .unwrap_or(None)
+                .is_some();
+            if !exists {
+                tracing::error!(error = %e, "member assign failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": "assign failed"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -338,16 +504,28 @@ async fn bulk_groups(
                     .await
                     .unwrap_or(None);
                 match row {
-                    Some(g) if g.domain_id.is_none() || g.domain_id == Some(domain) => {
-                        let prot = !g.group_protected;
-                        let mut am: groups::ActiveModel = g.into();
-                        // flip group_protected
-                        am.group_protected = Set(prot);
-                        am.updated_at = Set(crate::routing_db::now());
-                        let _ = am.update(db).await;
-                        results.push(serde_json::json!({"group_uuid": gid, "action": "toggled", "protected": prot}));
+                    Some(g) => {
+                        if let Some((_, msg)) = group_patch_error(&claims, domain, &g) {
+                            results.push(serde_json::json!({"group_uuid": gid, "error": msg}));
+                        } else {
+                            let prot = !g.group_protected;
+                            let mut am: groups::ActiveModel = g.into();
+                            // flip group_protected
+                            am.group_protected = Set(prot);
+                            am.updated_at = Set(crate::routing_db::now());
+                            match am.update(db).await {
+                                Ok(_) => results.push(
+                                    serde_json::json!({"group_uuid": gid, "action": "toggled", "protected": prot}),
+                                ),
+                                Err(e) => results.push(
+                                    serde_json::json!({"group_uuid": gid, "error": format!("{e}")}),
+                                ),
+                            }
+                        }
                     }
-                    _ => results.push(serde_json::json!({"group_uuid": gid, "error": "not found"})),
+                    None => {
+                        results.push(serde_json::json!({"group_uuid": gid, "error": "not found"}))
+                    }
                 }
             }
             "copy" => match copy_group_inner(db, domain, gid).await {
@@ -361,9 +539,8 @@ async fn bulk_groups(
                     .unwrap_or(None);
                 match row {
                     Some(g) => {
-                        if g.domain_id.is_some() && g.domain_id != Some(domain) {
-                            results
-                                .push(serde_json::json!({"group_uuid": gid, "error": "not found"}));
+                        if let Some((_, msg)) = group_delete_error(&claims, domain, &g) {
+                            results.push(serde_json::json!({"group_uuid": gid, "error": msg}));
                         } else {
                             let am: groups::ActiveModel = g.into();
                             match am.delete(db).await {
@@ -405,7 +582,9 @@ async fn copy_group_inner(
     let now = crate::routing_db::now();
     let am = groups::ActiveModel {
         group_uuid: Set(nid),
-        domain_id: Set(g.domain_id.or(Some(domain))),
+        // Copies are always tenant-owned; never clone a global group into a
+        // new global group from a tenant request.
+        domain_id: Set(Some(domain)),
         name: Set(format!("{}-copy", g.name)),
         description: Set(g.description.clone()),
         group_level: Set(g.group_level),
@@ -482,13 +661,9 @@ async fn toggle_group(
         )
             .into_response();
     };
-    if g.domain_id.is_some() && g.domain_id != Some(domain) {
-        tracing::warn!("group not found");
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": "Group not found"})),
-        )
-            .into_response();
+    if let Some(err) = group_patch_error(&claims, domain, &g) {
+        tracing::warn!("group not found or forbidden");
+        return group_error_response(err);
     }
     let prot = !g.group_protected;
     let mut am: groups::ActiveModel = g.into();
@@ -588,21 +763,46 @@ async fn add_group_user(
     };
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
-    let g = groups::Entity::find_by_id(id).one(db).await.unwrap_or(None);
-    if g.is_none() {
+    let g = match groups::Entity::find_by_id(id).one(db).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, "group user add: group lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(g) = g else {
         tracing::warn!("group user not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
         )
             .into_response();
+    };
+    if let Some(err) = group_membership_error(&claims, domain, &g) {
+        tracing::warn!("group user add denied: group scope");
+        return group_error_response(err);
     }
-    if users::Entity::find_by_id(uid)
+    // Target user must belong to the caller's tenant.
+    let user = match users::Entity::find_by_id(uid)
+        .filter(users::Column::DomainId.eq(domain))
         .one(db)
         .await
-        .unwrap_or(None)
-        .is_none()
     {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!(error = %e, "group user add: user lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    if user.is_none() {
         tracing::warn!("group user not found");
         return (
             StatusCode::NOT_FOUND,
@@ -610,13 +810,48 @@ async fn add_group_user(
         )
             .into_response();
     }
-    let am = user_groups::ActiveModel {
-        id: Set(uuid::Uuid::now_v7()),
-        user_uuid: Set(uid),
-        group_uuid: Set(id),
-        domain_id: Set(domain),
+    let existing = match user_groups::Entity::find()
+        .filter(user_groups::Column::GroupUuid.eq(id))
+        .filter(user_groups::Column::UserUuid.eq(uid))
+        .one(db)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "group user add: membership lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
     };
-    let _ = am.insert(db).await;
+    if existing.is_none() {
+        let am = user_groups::ActiveModel {
+            id: Set(uuid::Uuid::now_v7()),
+            user_uuid: Set(uid),
+            group_uuid: Set(id),
+            domain_id: Set(domain),
+        };
+        if let Err(e) = am.insert(db).await {
+            // Idempotent duplicate race: if the row now exists treat as success.
+            let now_exists = user_groups::Entity::find()
+                .filter(user_groups::Column::GroupUuid.eq(id))
+                .filter(user_groups::Column::UserUuid.eq(uid))
+                .one(db)
+                .await
+                .unwrap_or(None)
+                .is_some();
+            if !now_exists {
+                tracing::error!(error = %e, "group user add failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": "assign failed"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     (
         StatusCode::CREATED,
         Json(serde_json::json!({"group_uuid": id, "user_uuid": uid})),
@@ -633,7 +868,51 @@ async fn remove_group_user(
         return (s, j).into_response();
     }
     let db = crate::routing_db::conn().await;
-    let _domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let g = match groups::Entity::find_by_id(id).one(db).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, "group user remove: group lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(g) = g else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    if let Some(err) = group_membership_error(&claims, domain, &g) {
+        return group_error_response(err);
+    }
+    // Only memberships for users in the caller's tenant may be removed.
+    let user_in_domain = match users::Entity::find_by_id(uid)
+        .filter(users::Column::DomainId.eq(domain))
+        .one(db)
+        .await
+    {
+        Ok(u) => u.is_some(),
+        Err(e) => {
+            tracing::error!(error = %e, "group user remove: user lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    if !user_in_domain {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     let row = user_groups::Entity::find()
         .filter(user_groups::Column::GroupUuid.eq(id))
         .filter(user_groups::Column::UserUuid.eq(uid))
@@ -643,8 +922,17 @@ async fn remove_group_user(
     match row {
         Some(r) => {
             let am: user_groups::ActiveModel = r.into();
-            let _ = am.delete(db).await;
-            StatusCode::NO_CONTENT.into_response()
+            match am.delete(db).await {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "group user remove failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": "delete failed"})),
+                    )
+                        .into_response()
+                }
+            }
         }
         None => {
             tracing::warn!("group user not found");
@@ -672,11 +960,42 @@ async fn remove_group_users_bulk(
         .cloned()
         .unwrap_or_default();
     let db = crate::routing_db::conn().await;
-    let _domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let g = match groups::Entity::find_by_id(id).one(db).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, "group users bulk remove: group lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(g) = g else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    if let Some(err) = group_membership_error(&claims, domain, &g) {
+        return group_error_response(err);
+    }
     let mut removed = 0;
     for item in ids {
         let uid = item.as_str().and_then(|s| s.parse::<uuid::Uuid>().ok());
         if let Some(uid) = uid {
+            // Only memberships for users in the caller's tenant may be removed.
+            let user_in_domain = users::Entity::find_by_id(uid)
+                .filter(users::Column::DomainId.eq(domain))
+                .one(db)
+                .await
+                .unwrap_or(None)
+                .is_some();
+            if !user_in_domain {
+                continue;
+            }
             let row = user_groups::Entity::find()
                 .filter(user_groups::Column::GroupUuid.eq(id))
                 .filter(user_groups::Column::UserUuid.eq(uid))
@@ -685,8 +1004,9 @@ async fn remove_group_users_bulk(
                 .unwrap_or(None);
             if let Some(r) = row {
                 let am: user_groups::ActiveModel = r.into();
-                if am.delete(db).await.is_ok() {
-                    removed += 1;
+                match am.delete(db).await {
+                    Ok(_) => removed += 1,
+                    Err(e) => tracing::warn!(error = %e, "group users bulk remove: delete failed"),
                 }
             }
         }
@@ -708,18 +1028,27 @@ async fn list_group_permissions(
     }
     use pbx_db::entities::{group_permissions, permissions};
     let db = crate::routing_db::conn().await;
-    let _domain = crate::routing_db::tenant_domain(db, &claims).await;
-    if groups::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap_or(None)
-        .is_none()
-    {
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let g = match groups::Entity::find_by_id(id).one(db).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, "group permissions list: group lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(g) = g else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
         )
             .into_response();
+    };
+    if let Some(err) = group_mutation_error(&claims, domain, &g) {
+        return group_error_response(err);
     }
     let assigned = group_permissions::Entity::find()
         .filter(group_permissions::Column::GroupUuid.eq(id))
@@ -777,26 +1106,49 @@ async fn put_group_permissions(
     use pbx_db::entities::{group_permissions, permissions};
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
-    if groups::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .unwrap_or(None)
-        .is_none()
-    {
+    let g = match groups::Entity::find_by_id(id).one(db).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, "group permissions update: group lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "lookup failed"})),
+            )
+                .into_response();
+        }
+    };
+    let Some(g) = g else {
         tracing::warn!("group permissions not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "Group not found"})),
         )
             .into_response();
+    };
+    if let Some(err) = group_mutation_error(&claims, domain, &g) {
+        return group_error_response(err);
     }
+    let group_domain = g.domain_id;
+    let txn = match crate::routing_db::tenant_txn(db, &claims).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "group permissions update: txn failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "update failed"})),
+            )
+                .into_response();
+        }
+    };
     // accept permission_uuids | permission_names | permissions | items[{...assigned}]
     let mut want: Vec<uuid::Uuid> = Vec::new();
     if let Some(arr) = payload.get("permission_uuids").and_then(|v| v.as_array()) {
         for v in arr {
             if let Some(s) = v.as_str() {
                 if let Ok(u) = s.parse() {
-                    want.push(u);
+                    if !want.contains(&u) {
+                        want.push(u);
+                    }
                 }
             }
         }
@@ -822,11 +1174,32 @@ async fn put_group_permissions(
         if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
             for v in arr {
                 if let Some(name) = v.as_str() {
-                    let row = permissions::Entity::find()
+                    if is_reserved_permission(name) && !is_superadmin(&claims) {
+                        tracing::warn!(
+                            permission = name,
+                            "group permissions update denied: reserved permission"
+                        );
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({"detail": "cannot grant reserved permission"})),
+                        )
+                            .into_response();
+                    }
+                    let row = match permissions::Entity::find()
                         .filter(permissions::Column::Name.eq(name.to_owned()))
-                        .one(db)
+                        .one(&txn)
                         .await
-                        .unwrap_or(None);
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::error!(error = %e, "group permissions update: permission lookup failed");
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"detail": "update failed"})),
+                            )
+                                .into_response();
+                        }
+                    };
                     if let Some(p) = row {
                         if !want.contains(&p.permission_uuid) {
                             want.push(p.permission_uuid);
@@ -836,34 +1209,107 @@ async fn put_group_permissions(
             }
         }
     }
-    // replace assignments
-    let existing = group_permissions::Entity::find()
+    // UUID-based payloads can also target a reserved permission row; reject
+    // before mutating anything.
+    if !is_superadmin(&claims) {
+        for pid in &want {
+            let row = match permissions::Entity::find_by_id(*pid).one(&txn).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(error = %e, "group permissions update: permission lookup failed");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": "update failed"})),
+                    )
+                        .into_response();
+                }
+            };
+            if row
+                .as_ref()
+                .is_some_and(|p| is_reserved_permission(&p.name))
+            {
+                tracing::warn!(
+                    permission_uuid = %pid,
+                    "group permissions update denied: reserved permission"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"detail": "cannot grant reserved permission"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    // replace assignments inside the tenant transaction
+    let existing = match group_permissions::Entity::find()
         .filter(group_permissions::Column::GroupUuid.eq(id))
-        .all(db)
+        .all(&txn)
         .await
-        .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "group permissions update: existing lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": "update failed"})),
+            )
+                .into_response();
+        }
+    };
     for gp in existing {
         if !want.contains(&gp.permission_uuid) {
             let am: group_permissions::ActiveModel = gp.into();
-            let _ = am.delete(db).await;
+            if let Err(e) = am.delete(&txn).await {
+                tracing::error!(error = %e, "group permissions update: delete failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": "update failed"})),
+                )
+                    .into_response();
+            }
         }
     }
     for pid in &want {
-        let has = group_permissions::Entity::find()
+        let has = match group_permissions::Entity::find()
             .filter(group_permissions::Column::GroupUuid.eq(id))
             .filter(group_permissions::Column::PermissionUuid.eq(*pid))
-            .one(db)
+            .one(&txn)
             .await
-            .unwrap_or(None);
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "group permissions update: membership lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": "update failed"})),
+                )
+                    .into_response();
+            }
+        };
         if has.is_none() {
             let am = group_permissions::ActiveModel {
                 id: Set(uuid::Uuid::now_v7()),
                 group_uuid: Set(id),
                 permission_uuid: Set(*pid),
-                domain_id: Set(Some(domain)),
+                domain_id: Set(group_domain),
             };
-            let _ = am.insert(db).await;
+            if let Err(e) = am.insert(&txn).await {
+                tracing::error!(error = %e, "group permissions update: insert failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"detail": "update failed"})),
+                )
+                    .into_response();
+            }
         }
+    }
+    if let Err(e) = txn.commit().await {
+        tracing::error!(error = %e, "group permissions update: commit failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"detail": "update failed"})),
+        )
+            .into_response();
     }
     let data: Vec<serde_json::Value> = want
         .iter()
@@ -911,9 +1357,32 @@ async fn patch_group(
         )
             .into_response();
     };
+    if let Some(err) = group_patch_error(&claims, domain, &r) {
+        return group_error_response(err);
+    }
+    let new_name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_lowercase());
+    if let Some(ref name) = new_name {
+        if is_reserved_group_name(name) && !is_superadmin(&claims) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"detail": "reserved group name"})),
+            )
+                .into_response();
+        }
+        if !valid_name(name) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"detail": "group name must match ^[a-z0-9_-]{2,64}$"})),
+            )
+                .into_response();
+        }
+    }
     let mut am: groups::ActiveModel = r.into();
-    if let Some(v) = payload.get("name").and_then(|v| v.as_str()) {
-        am.name = Set(v.to_owned());
+    if let Some(name) = new_name {
+        am.name = Set(name);
     }
     if let Some(v) = payload.get("description").and_then(|v| v.as_str()) {
         am.description = Set(Some(v.to_owned()));
@@ -953,6 +1422,9 @@ async fn delete_group(
         )
             .into_response();
     };
+    if let Some(err) = group_delete_error(&claims, domain, &r) {
+        return group_error_response(err);
+    }
     let am: groups::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),

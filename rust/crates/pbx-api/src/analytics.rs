@@ -82,9 +82,17 @@ fn db_unavailable(detail: String) -> axum::response::Response {
 // ---- handlers ----
 // Python parity: `{"total_calls","today_calls","avg_duration"}`.
 // No `start_stamp` column in Rust CDR → today == total (documented).
+fn deny_cdr(claims: &pbx_core::auth::Claims) -> Option<axum::response::Response> {
+    crate::tenant::deny_if_missing_any(claims, &["cdr_view", "xml_cdr_view"])
+        .map(|(s, j)| (s, j).into_response())
+}
+
 async fn analytics_summary(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let rows = match tenant_narrow(db, domain).await {
@@ -112,6 +120,9 @@ async fn analytics_daily(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let days: usize = q
         .get("days")
         .and_then(|v| v.parse().ok())
@@ -136,6 +147,9 @@ async fn analytics_daily(
 async fn analytics_by_direction(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let rows = match tenant_narrow(db, domain).await {
@@ -158,6 +172,9 @@ async fn analytics_by_direction(
 async fn analytics_by_hangup(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let rows = match tenant_narrow(db, domain).await {
@@ -169,8 +186,12 @@ async fn analytics_by_hangup(
         *map.entry(r.hangup.clone().unwrap_or_else(|| "unknown".to_owned()))
             .or_insert(0) += 1;
     }
-    let mut data: Vec<serde_json::Value> = map.into_iter().take(10).map(|(hangup_cause, count)| serde_json::json!({"hangup_cause": hangup_cause, "count": count})).collect();
+    let mut data: Vec<serde_json::Value> = map
+        .into_iter()
+        .map(|(hangup_cause, count)| serde_json::json!({"hangup_cause": hangup_cause, "count": count}))
+        .collect();
     data.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+    data.truncate(10);
     Json(serde_json::json!({"data": data})).into_response()
 }
 
@@ -178,6 +199,9 @@ async fn analytics_top_extensions(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let limit: usize = q
         .get("limit")
         .and_then(|v| v.parse().ok())
@@ -217,6 +241,9 @@ async fn analytics_top_extensions(
 async fn analytics_hourly(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let total = match tenant_count(db, domain).await {
@@ -241,6 +268,9 @@ use chrono::Timelike;
 async fn analytics_system_counts(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     // No silent zeros (T7): any count failure → 503 `{detail}`.
@@ -308,6 +338,9 @@ async fn analytics_system_counts(
 async fn analytics_answer_rate(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_cdr(&claims) {
+        return r;
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let rows = match tenant_narrow(db, domain).await {

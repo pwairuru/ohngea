@@ -1,4 +1,43 @@
 export const API_BASE = "/api/v1";
+export const AUTH_CHANGED_EVENT = "pbx:auth-changed";
+
+export type AuthChangedDetail = { authenticated: boolean };
+
+export function notifyAuthChanged(authenticated: boolean) {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(new CustomEvent<AuthChangedDetail>(AUTH_CHANGED_EVENT, { detail: { authenticated } }));
+  } catch { /* noop */ }
+}
+
+function clearStorageKeysWithPrefixes(storage: Storage, prefixes: string[]) {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key && prefixes.some((p) => key.startsWith(p))) keys.push(key);
+    }
+    keys.forEach((key) => storage.removeItem(key));
+  } catch { /* noop */ }
+}
+
+/**
+ * Clear every auth/user-scoped value from both web storages.
+ * Theme and other non-user UI preferences are intentionally preserved.
+ */
+export function clearAuthStorage() {
+  if (typeof window === "undefined") return;
+  const exactKeys = ["token", "domain", "domain_id"];
+  const prefixes = ["webphone:", "user:"];
+  try {
+    exactKeys.forEach((key) => localStorage.removeItem(key));
+    clearStorageKeysWithPrefixes(localStorage, prefixes);
+  } catch { /* noop */ }
+  try {
+    exactKeys.forEach((key) => sessionStorage.removeItem(key));
+    clearStorageKeysWithPrefixes(sessionStorage, prefixes);
+  } catch { /* noop */ }
+}
 
 export function authHeaders(): HeadersInit {
   try {
@@ -29,9 +68,14 @@ export async function apiFetch(path: string, opts: RequestInit = {}) {
   const res = await fetch(`${API_BASE}${path}`, { credentials: "include", ...opts, headers });
   if (res.status === 401) {
     try {
-      localStorage.removeItem("token");
+      clearAuthStorage();
+      notifyAuthChanged(false);
     } catch { /* noop */ }
-    if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+    if (
+      typeof window !== "undefined" &&
+      !window.location.pathname.startsWith("/login") &&
+      !window.location.pathname.startsWith("/setup")
+    ) {
       const next = encodeURIComponent(window.location.pathname + window.location.search);
       window.location.href = `/login?next=${next}`;
     }

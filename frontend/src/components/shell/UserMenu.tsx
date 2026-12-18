@@ -1,12 +1,16 @@
 import * as React from "react";
 import { useNavigate } from "react-router-dom";
-import { apiFetch } from "../../lib/api";
+import { apiFetch, API_BASE, authHeaders, clearAuthStorage, notifyAuthChanged } from "../../lib/api";
+import { clearToasts } from "../../lib/toast";
+import { useWebPhone } from "../../context/WebPhoneContext";
 
 export function UserMenu() {
   const nav = useNavigate();
+  const { disconnect } = useWebPhone();
   const [open, setOpen] = React.useState(false);
   const [me, setMe] = React.useState<{ username?: string; domain_id?: string }>({});
   const ref = React.useRef<HTMLDivElement>(null);
+  const loggingOutRef = React.useRef(false);
 
   React.useEffect(() => {
     apiFetch("/auth/me").then(setMe).catch(() => {});
@@ -22,6 +26,29 @@ export function UserMenu() {
   }, [open]);
 
   const initial = (me.username ?? "U").charAt(0).toUpperCase();
+
+  const handleLogout = async () => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setOpen(false);
+    try {
+      const headers = authHeaders();
+      // Best-effort server-side token/cookie revocation; never block logout on 401/network errors.
+      void fetch(`${API_BASE}/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        keepalive: true,
+      }).catch(() => {});
+    } catch { /* noop */ }
+    try {
+      await disconnect();
+    } catch { /* noop */ }
+    clearAuthStorage();
+    clearToasts();
+    notifyAuthChanged(false);
+    nav("/login", { replace: true });
+  };
 
   return (
     <div ref={ref} className="relative">
@@ -41,10 +68,7 @@ export function UserMenu() {
           <div className="my-1 border-t" />
           <button
             data-testid="logout-btn"
-            onClick={() => {
-              localStorage.removeItem("token");
-              nav("/login");
-            }}
+            onClick={handleLogout}
             className="w-full rounded px-2 py-1.5 text-left text-sm hover:bg-accent min-h-[36px]"
           >
             Logout

@@ -1,17 +1,19 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
-import { WebPhoneProvider, useWebPhone } from "../../context/WebPhoneContext";
+import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
+import { WebPhoneProvider, useWebPhone, validateWssUrl, isValidDialDestination } from "../../context/WebPhoneContext";
 import { WebPhoneContext } from "../../context/WebPhoneContext";
 import { WebPhoneButton } from "./WebPhoneButton";
 import { WebPhonePopup } from "./WebPhonePopup";
 import { apiFetch } from "../../lib/api";
 
+const sipState = vi.hoisted(() => ({ lastUA: null as any }));
+
 vi.mock("sip.js", () => ({
-  UserAgent: class { static makeURI(s: string){return s} constructor(_o:any){ } start=vi.fn(()=>Promise.resolve()); stop=vi.fn(); delegate={} },
+  UserAgent: class { static makeURI(s: string){return s} constructor(_o:any){ sipState.lastUA = this; } start=vi.fn(()=>Promise.resolve()); stop=vi.fn(); delegate:any={}; },
   Registerer: class { state="Initial"; constructor(_a:any){} register=vi.fn(()=>Promise.resolve()); unregister=vi.fn(); stateChange=new (class{addListener(){}}); },
   SessionState: { Initial: "Initial", Establishing:"Establishing", Established:"Established", Terminated:"Terminated" },
-  Inviter: class { state="Initial"; constructor(_a:any,_b:any,_c:any){} invite=vi.fn(()=>Promise.resolve()); },
+  Inviter: class { state="Initial"; constructor(_a:any,_b:any,_c:any){} invite=vi.fn(()=>Promise.resolve()); stateChange=new (class{addListener(){}}); },
 }));
 
 vi.mock("../../lib/api", async () => {
@@ -107,6 +109,17 @@ describe("WebPhonePopup", ()=>{
     const saveBtn = screen.getByTestId("save-register");
     fireEvent.click(saveBtn);
     expect(await screen.findByText(/WSS URL must start with wss:\/\//i)).toBeInTheDocument();
+    // URL parser rejects query-string host confusion and non-exact hostnames
+    fireEvent.change(wssInput, {target:{value:"ws://evil?localhost"}});
+    fireEvent.click(saveBtn);
+    expect(await screen.findByText(/ws:\/\/ only allowed for localhost/i)).toBeInTheDocument();
+    fireEvent.change(wssInput, {target:{value:"ws://localhost.evil.com:5066"}});
+    fireEvent.click(saveBtn);
+    expect(await screen.findByText(/ws:\/\/ only allowed for localhost/i)).toBeInTheDocument();
+    // exact loopback host is accepted (connect is stubbed)
+    fireEvent.change(wssInput, {target:{value:"ws://localhost:5066"}});
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(screen.queryByText(/ws:\/\/ only allowed for localhost/i)).not.toBeInTheDocument());
   });
 
   it("shows incoming banner with Answer/Reject and dialpad grid/call controls", async()=>{
@@ -159,5 +172,125 @@ describe("WebPhonePopup", ()=>{
     render(<ActiveWrapper/>);
     expect(await screen.findByTestId("hangup-btn")).toBeInTheDocument();
     expect(screen.getByText("Unmute")).toBeInTheDocument();
+  });
+});
+
+function SecurityProbe({cfg, callDest, onCallError}:{cfg:any; callDest:string; onCallError:(msg:string)=>void}){
+  const {connect, disconnect, call, registrationState, registrationError} = useWebPhone();
+  return (
+    <>
+      <span data-testid="sec-reg">{registrationState}</span>
+      <span data-testid="sec-err">{registrationError || ""}</span>
+      <button onClick={()=>void connect(cfg)}>do-connect</button>
+      <button onClick={()=>void disconnect()}>do-disconnect</button>
+      <button onClick={()=>{ void call(callDest).catch((e:any)=> onCallError(e?.message || String(e))); }}>do-call</button>
+    </>
+  );
+}
+
+function CallStateProbe({cfg}:{cfg:any}){
+  const {connect, hangup, callState, registrationState} = useWebPhone();
+  return (
+    <>
+      <span data-testid="call-state">{callState}</span>
+      <span data-testid="call-reg">{registrationState}</span>
+      <button onClick={()=>void connect(cfg)}>call-connect</button>
+      <button onClick={()=>void hangup()}>call-hangup</button>
+    </>
+  );
+}
+
+describe("WebPhone security validation", ()=>{
+  beforeEach(()=>{
+    localStorage.clear();
+    sessionStorage.clear();
+    const payload = { domain_id: "test-domain", sub: "test-user" };
+    const token = `h.${btoa(JSON.stringify(payload))}.s`;
+    localStorage.setItem("token", token);
+    localStorage.setItem("domain_id", "test-domain");
+    sipState.lastUA = null;
+  });
+
+  it("validates WSS URLs with exact loopback exception", ()=>{
+    expect(validateWssUrl("wss://pbx.example.com/wss")).toBeNull();
+    expect(validateWssUrl("ws://localhost:5066")).toBeNull();
+    expect(validateWssUrl("ws://127.0.0.1:5066")).toBeNull();
+    expect(validateWssUrl("ws://[::1]:5066")).toBeNull();
+    expect(validateWssUrl("http://pbx.example.com")).toMatch(/WSS URL must start with wss:\/\//i);
+    expect(validateWssUrl("ws://evil?localhost")).toMatch(/only allowed for localhost/i);
+    expect(validateWssUrl("ws://localhost.evil.com:5066")).toMatch(/only allowed for localhost/i);
+    expect(validateWssUrl("")).toBe("WSS URL is required");
+  });
+
+  it("validates dial destinations", ()=>{
+    expect(isValidDialDestination("1001")).toBe(true);
+    expect(isValidDialDestination("+1*23#sip.user-1")).toBe(true);
+    expect(isValidDialDestination("1001@evil.com")).toBe(false);
+    expect(isValidDialDestination("1001;transport=tcp")).toBe(false);
+    expect(isValidDialDestination("10 01")).toBe(false);
+    expect(isValidDialDestination("1001\n")).toBe(false);
+    expect(isValidDialDestination("")).toBe(false);
+    expect(isValidDialDestination("a".repeat(65))).toBe(false);
+  });
+
+  it("rejects non-loopback ws in connect, keeps password out of localStorage, and clears on disconnect", async()=>{
+    const badCfg = { sip_uri: "sip:1001@example.com", wss_url: "ws://evil?localhost", auth_user: "1001", password: "secret" };
+    let callError = "";
+    const { unmount } = render(<WebPhoneProvider><SecurityProbe cfg={badCfg} callDest="1002" onCallError={(m)=>callError=m}/></WebPhoneProvider>);
+    fireEvent.click(screen.getByText("do-connect"));
+    await waitFor(()=> expect(screen.getByTestId("sec-reg").textContent).toBe("failed"));
+    expect(screen.getByTestId("sec-err").textContent).toMatch(/ws:\/\/ only allowed for localhost/i);
+    unmount();
+
+    const key = "webphone:cfg:test-domain:test-user";
+    const secretKey = "webphone:secret:test-domain:test-user";
+    const goodCfg = { sip_uri: "sip:1001@example.com", wss_url: "wss://pbx.example.com/wss", auth_user: "1001", password: "secret" };
+    render(<WebPhoneProvider><SecurityProbe cfg={goodCfg} callDest="1001@evil.com" onCallError={(m)=>callError=m}/></WebPhoneProvider>);
+    fireEvent.click(screen.getByText("do-connect"));
+    await waitFor(()=> expect(screen.getByTestId("sec-reg").textContent).toBe("registered"));
+
+    const stored = JSON.parse(localStorage.getItem(key) || "{}");
+    expect(stored.password).toBeUndefined();
+    expect(stored.auth_user).toBe("1001");
+    expect(sessionStorage.getItem(secretKey)).toBe("secret");
+
+    fireEvent.click(screen.getByText("do-call"));
+    await waitFor(()=> expect(callError).toBe("Invalid destination"));
+
+    fireEvent.click(screen.getByText("do-disconnect"));
+    await waitFor(()=> expect(screen.getByTestId("sec-reg").textContent).toBe("unconfigured"));
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(sessionStorage.getItem(secretKey)).toBeNull();
+  });
+
+  it("migrates legacy inline SIP password to sessionStorage during hydrate", async()=>{
+    const key = "webphone:cfg:test-domain:test-user";
+    const secretKey = "webphone:secret:test-domain:test-user";
+    localStorage.setItem(key, JSON.stringify({ sip_uri: "sip:1001@example.com", wss_url: "wss://pbx.example.com/wss", auth_user: "1001", password: "legacy" }));
+    render(<WebPhoneProvider><Probe/></WebPhoneProvider>);
+    await waitFor(()=> expect(sessionStorage.getItem(secretKey)).toBe("legacy"));
+    const stored = JSON.parse(localStorage.getItem(key) || "{}");
+    expect(stored.password).toBeUndefined();
+  });
+
+  it("rejects incoming call via reject() instead of bye() on hangup", async()=>{
+    const cfg = { sip_uri: "sip:1001@example.com", wss_url: "wss://pbx.example.com/wss", auth_user: "1001", password: "secret" };
+    render(<WebPhoneProvider><CallStateProbe cfg={cfg}/></WebPhoneProvider>);
+    fireEvent.click(screen.getByText("call-connect"));
+    await waitFor(()=> expect(screen.getByTestId("call-reg").textContent).toBe("registered"));
+    const reject = vi.fn(async()=>{});
+    const bye = vi.fn(async()=>{});
+    const invitation = {
+      stateChange: { addListener: vi.fn() },
+      reject,
+      bye,
+      remoteIdentity: { uri: { user: "1002" } },
+    };
+    act(()=>{ sipState.lastUA.delegate.onInvite(invitation); });
+    await waitFor(()=> expect(screen.getByTestId("call-state").textContent).toBe("incoming"));
+    fireEvent.click(screen.getByText("call-hangup"));
+    await waitFor(()=> expect(reject).toHaveBeenCalledTimes(1));
+    expect(bye).not.toHaveBeenCalled();
+    await waitFor(()=> expect(screen.getByTestId("call-state").textContent).toBe("idle"));
   });
 });

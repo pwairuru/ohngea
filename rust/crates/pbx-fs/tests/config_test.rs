@@ -206,14 +206,11 @@ fn vars_hostname_scoped_provision_excluded_exec_set_mapped() {
         "foreign hostname excluded: {xml}"
     );
     assert!(!xml.contains("provvar"), "Provision excluded: {xml}");
-    assert!(
-        xml.contains("<X-PRE-PROCESS cmd=\"exec-set\" data=\"dynvar=cmd\" />"),
-        "Exec-Set maps to exec-set: {xml}"
-    );
-    assert!(
-        xml.contains("<!-- General -->") && xml.contains("<!-- Exec-Set -->"),
-        "{xml}"
-    );
+    // Security hardening: Exec-Set executes shell commands in FreeSWITCH,
+    // so API-managed vars only ever render the inert `set` command.
+    assert!(!xml.contains("dynvar"), "Exec-Set row blocked: {xml}");
+    assert!(!xml.contains("exec-set"), "Exec-Set command blocked: {xml}");
+    assert!(xml.contains("<!-- General -->"), "{xml}");
 }
 
 #[test]

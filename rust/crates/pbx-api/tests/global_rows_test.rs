@@ -107,14 +107,26 @@ async fn global_rows_visible_unconditionally() {
     )
     .await;
     let g_vm = uniq("2001");
-    insert_global(
-        "voicemails",
-        "voicemail_uuid",
-        &uuid::Uuid::now_v7().to_string(),
-        ", voicemail_id, voicemail_password",
-        &format!(", '{g_vm}', '1234'"),
-    )
-    .await;
+    // Use the entity insert: sqlx-sqlite decodes Uuid columns only from
+    // blob form, so a raw text UUID insert would fail row hydration.
+    let now = pbx_api::routing_db::now();
+    {
+        use sea_orm::{ActiveModelTrait, Set};
+        let db = pbx_api::routing_db::conn().await;
+        pbx_db::entities::voicemails::ActiveModel {
+            voicemail_uuid: Set(uuid::Uuid::now_v7()),
+            domain_id: Set(None),
+            voicemail_id: Set(g_vm.clone()),
+            voicemail_password: Set("1234".to_owned()),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert global voicemail");
+    }
     let g_conf = uniq("confglobal");
     insert_global(
         "conferences",

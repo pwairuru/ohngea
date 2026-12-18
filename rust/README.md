@@ -160,6 +160,41 @@ dialplan + `sofia status` RUNNING + `originate user/from@domain
 &bridge(user/to@domain)` + channels via `show channels as json` + real
 `uuid_kill` + CDR `NORMAL_CLEARING` poll against the live switch.
 
+## Fresh-server bring-up (packageable live stack)
+
+One-time per server. Everything below is committed; only `.env` values and
+generated credential files are host-specific (git-ignored).
+
+```bash
+# 0. Prerequisites: docker + compose plugin, UDP 5060 + 16384-17384 and
+#    TCP 8011/8060/8022 reachable from the phones' LAN.
+# 1. Configure (all required — release binaries fail closed on placeholders):
+cp .env.example .env
+#    set POSTGRES_PASSWORD, FS_JWT_SECRET, FS_ESL_PASSWORD, FS_XML_PASSWORD
+#    (openssl rand -hex 32 each), JWT_SECRET, LAN_IP=<this host's LAN IP>,
+#    RUST_API_PORT if 8011 is taken.
+# 2. Generate the switch credential confs + stamp LAN IP into sofia.conf:
+sh rust/setup-fs-creds.sh
+#    (re-run after any FS_*_PASSWORD or LAN_IP change, then recreate freeswitch)
+# 3. Boot the full stack (postgres 19 + api + freeswitch + frontend):
+docker compose --env-file .env -f rust/live-compose.yml \
+  -f rust/docker-compose.frontend.yml -f rust/docker-compose.creds.yml \
+  up -d --build db rust-api freeswitch frontend
+# 4. Bootstrap the tenant (one time): open http://<LAN_IP>:8060, create the
+#    domain + admin. Bootstrap also seeds per-tenant dialplans/vars/sip
+#    profiles and repoints the seeded `default`-context bridges at the new
+#    domain, so extension-to-extension calls route immediately.
+# 5. Create extensions in the UI (user_context/dial_string defaults are
+#    handled), register phones at <LAN_IP>:5060/udp, dial by extension.
+```
+
+What the automation guarantees on a new box: migrator builds the schema
+(incl. the 15 `devices` columns the `system_counts` dashboard needs);
+seed data lands per tenant; the internal Sofia profile hunts the `default`
+dialplan context the API renders; `localnet.auto` is container-derived so
+SDP advertises the reachable ext-RTP IP; RTP range matches the published
+ports; login proxy buffers fit release JWT headers.
+
 Self-contained live-B stack (B core): `rust/live-compose.yml` defines
 `db` + `rust-api` + `freeswitch` in one file (no missing base file —
 the old `docker-compose.yml -f rust/docker-compose.fs.yml` overlay is
@@ -172,13 +207,14 @@ bash rust/tests/live_fs_B.sh
 
 Host env: `FS_ESL_HOST=127.0.0.1 FS_ESL_PORT=8022` (host-mapped ESL);
 in-container ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT` inside
-`rust-api`); xml_curl/CDR Basic is `FS_XML_USER:FS_XML_PASSWORD`
-(`freeswitch:ClueCon`, matching `xml_curl.conf.xml`); API is
-`:${RUST_API_PORT:-8001}` on the host, `:8000` + `api` alias
-in-container. Knobs: `RUST_API_PORT`, `LAN_IP` (FreeSWITCH ext-sip-ip),
-`FS_JWT_SECRET`. The stack is disposable (`down -v` wipes live-B
-Postgres) and seeds only the isolated `live-b.local` domain — never
-point it at prod.
+`rust-api`); xml_curl/CDR Basic is `FS_XML_USER:FS_XML_PASSWORD` from
+`.env` (release builds refuse the factory `ClueCon` — generate strong
+values and run `sh rust/setup-fs-creds.sh`; see Fresh-server bring-up).
+API is `:${RUST_API_PORT:-8011}` on the host, `:8000` + `api` alias
+in-container. Knobs: `RUST_API_PORT`, `LAN_IP` (stamped into sofia.conf
+ext IPs by the setup script), `FS_JWT_SECRET`. The stack is disposable
+(`down -v` wipes live-B Postgres) and seeds only the isolated
+`live-b.local` domain — never point it at prod.
 
 ## Production runbook
 
@@ -217,8 +253,8 @@ held to end of `main` so non-blocking writers never drop lines.
 
 ```bash
 LOG_LEVEL=debug cargo run -p pbx-api          # pretty lines on stdout (debug)
-LOG_FORMAT=json LOG_FILE=/var/log/ohngea/pbx-api.log ./target/release/pbx-api
-RUST_LOG=pbx_api=debug,sea_orm=warn ./target/release/pbx-api
+LOG_FORMAT=json LOG_FILE=/var/log/ohngea/pbx-api.log ./target/release/ongeapbx-api
+RUST_LOG=pbx_api=debug,sea_orm=warn ./target/release/ongeapbx-api
 ```
 
 - OTel hook: the `otel` cargo feature adds an opentelemetry layer slot to
@@ -233,7 +269,7 @@ Boot (release):
 ```bash
 cd rust
 cargo build --release -p pbx-api   # 3m34s cold / ~50s incremental, 0 warnings
-JWT_SECRET='<strong-random>' ./target/release/pbx-api   # listens 0.0.0.0:8000
+JWT_SECRET='<strong-random>' ./target/release/ongeapbx-api   # listens 0.0.0.0:8000
 curl -s http://localhost:8000/health                    # {"status":"ok","version":"0.1.0"}
 curl -s http://localhost:8000/api/v1                    # {_links: {...}}
 curl -s http://localhost:8000/api/v1/openapi.json       # {openapi: 3.1.0, ...}
@@ -246,7 +282,7 @@ UI wiring: frontend dev proxies `/api /auth /health /provision` → `:8000`
 Playwright (React UI × Rust backend):
 
 ```bash
-# terminal 1: JWT_SECRET=<dev> ./target/debug/pbx-api   # :8000, sqlite fallback
+# terminal 1: JWT_SECRET=<dev> ./target/debug/ongeapbx-api   # :8000, sqlite fallback
 # terminal 2: npx vite --port 5180                       # needs root .env.local API_PORT=8000
 E2E_API=http://localhost:5180 npx playwright test
 ```

@@ -44,6 +44,6 @@ export function Dialog({ open, onOpenChange, children }: { open: boolean; onOpen
 export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return <div className={cn("flex flex-col space-y-1.5 text-center sm:text-left mb-4", className)} {...props} />;
 }
-export function DialogTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
-  return <h3 className={cn("text-lg font-semibold", className)} {...props} />;
+export function DialogTitle({ className, id = "dialog-title", ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
+  return <h3 id={id} className={cn("text-lg font-semibold", className)} {...props} />;
 }

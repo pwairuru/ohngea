@@ -194,10 +194,11 @@ Desktop.ini
 *.key
 *.cert
 ohngea-builder.key
-# Live-stack load-test credential overrides (T9): generated from *.tpl with
+# Live-stack credential overrides: generated from *.tpl / base confs with
 # the REAL rotation secret — NEVER commit the generated files.
 rust/tests/sipp/load/xml_curl.load.conf.xml
 rust/tests/sipp/load/xml_cdr.load.conf.xml
+rust/tests/sipp/load/event_socket.load.conf.xml
 freebsd/pkg-repo/FreeBSD:15:amd64/
 freebsd/mfsbsd/work/
 freebsd/mfsbsd/mfsbsd.iso

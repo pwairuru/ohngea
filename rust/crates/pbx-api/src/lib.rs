@@ -26,8 +26,10 @@ mod gateways;
 mod groups;
 mod health;
 mod ivr_menus;
+pub mod list_query;
 pub mod logging;
 mod logs;
+mod media;
 mod menus;
 pub mod metrics;
 mod missing_tables;
@@ -195,7 +197,11 @@ fn default_per_page() -> u64 {
 
 impl PageQuery {
     pub fn normalized(&self) -> (u64, u64) {
-        pbx_db::pagination::paginate(self.page, self.per_page)
+        // Saturating parity with pbx_db::pagination::paginate (page>=1,
+        // per_page 1..=100) but without debug overflow on huge `page`.
+        let page = self.page.max(1);
+        let per_page = self.per_page.clamp(1, 100);
+        (per_page, page.saturating_sub(1).saturating_mul(per_page))
     }
 }
 
@@ -216,11 +222,16 @@ pub fn paged_body<T: serde::Serialize>(
 /// Returns headers to layer onto the JSON `{data, total, page, per_page}` body.
 pub fn paged_headers(base: &str, page: u64, per_page: u64, total: u64) -> axum::http::HeaderMap {
     let mut h = axum::http::HeaderMap::new();
-    h.insert("x-total-count", total.to_string().parse().unwrap());
-    if page * per_page < total {
+    if let Ok(total_value) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        h.insert("x-total-count", total_value);
+    }
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, 100);
+    if page.saturating_mul(per_page) < total {
+        let sep = if base.contains('?') { '&' } else { '?' };
         let link = format!(
-            "<{base}?page={}&per_page={per_page}>; rel=\"next\"",
-            page + 1
+            "<{base}{sep}page={}&per_page={per_page}>; rel=\"next\"",
+            page.saturating_add(1)
         );
         if let Ok(v) = link.parse() {
             h.insert(axum::http::header::LINK, v);
@@ -323,6 +334,7 @@ async fn pagination_fallback_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::body::Body;
+    use axum::response::IntoResponse as _;
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     let res = next.run(req).await;
@@ -338,9 +350,30 @@ async fn pagination_fallback_middleware(
     if !ctype.contains("application/json") {
         return res;
     }
+    // Avoid consuming very large known-size responses: leave body untouched.
+    const MAX_FALLBACK_BYTES: u64 = 4 * 1024 * 1024;
+    if let Some(len) = res
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if len > MAX_FALLBACK_BYTES {
+            return res;
+        }
+    }
     let (mut parts, body) = res.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024 * 4).await else {
-        return axum::response::Response::from_parts(parts, Body::empty());
+    // Unlimited buffer guarantees we never drop a >4MiB body (even without
+    // Content-Length) on the floor; only a transport read error fails.
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"detail": "response body read failed"})),
+            )
+                .into_response();
+        }
     };
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return axum::response::Response::from_parts(parts, Body::from(bytes));
@@ -351,38 +384,23 @@ async fn pagination_fallback_middleware(
     if v.get("data").and_then(|d| d.as_array()).is_none() {
         return axum::response::Response::from_parts(parts, Body::from(bytes));
     }
-    // page/per_page echo (defaults mirror PageQuery when absent/invalid).
-    let mut page: u64 = 1;
-    let mut per_page: u64 = 20;
-    for kv in query.split('&') {
-        let mut it = kv.splitn(2, '=');
-        match (it.next(), it.next()) {
-            (Some("page"), Some(n)) => {
-                page = n.parse().unwrap_or(1).max(1);
-            }
-            (Some("per_page"), Some(n)) => {
-                per_page = n.parse().unwrap_or(20).clamp(1, 100);
-            }
-            _ => {}
-        }
-    }
+    // page/per_page echo (defaults mirror ListQuery when absent/invalid).
+    let (page, per_page) = crate::list_query::parse_page_per_page(&query);
     if v.get("page").is_none() {
         v["page"] = serde_json::json!(page);
     }
     if v.get("per_page").is_none() {
         v["per_page"] = serde_json::json!(per_page);
     }
-    parts.headers.insert(
-        "x-total-count",
-        total
-            .to_string()
-            .parse()
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("0")),
-    );
-    if page * per_page < total {
-        let link = format!(
-            "<{path}?page={}&per_page={per_page}>; rel=\"next\"",
-            page + 1
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        parts.headers.insert("x-total-count", hv);
+    }
+    if page.saturating_mul(per_page) < total {
+        let link = crate::list_query::pagination_link(
+            &path,
+            if query.is_empty() { None } else { Some(&query) },
+            page.saturating_add(1),
+            per_page,
         );
         if let Ok(hv) = link.parse() {
             parts.headers.insert(axum::http::header::LINK, hv);

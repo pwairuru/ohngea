@@ -138,4 +138,47 @@ async fn contacts_link_children_crud() {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(l2["total"], 0, "{child} gone: {l2}");
     }
+
+    // Deleting the parent must cascade every child FK table (settings/phones
+    // especially) rather than 500 on a foreign-key constraint.
+    let (s, b) = call(
+        pbx_api::test_app(),
+        &token,
+        "POST",
+        &format!("/api/v1/contacts/{cid}/phones"),
+        Some(serde_json::json!({"phone_number": "5552"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create phone before delete: {b}");
+    let (s, b) = call(
+        pbx_api::test_app(),
+        &token,
+        "POST",
+        &format!("/api/v1/contacts/{cid}/settings"),
+        Some(serde_json::json!({"contact_setting_name": "tz", "contact_setting_value": "UTC"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create setting before delete: {b}");
+    let (s, b) = call(
+        pbx_api::test_app(),
+        &token,
+        "DELETE",
+        &format!("/api/v1/contacts/{cid}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::NO_CONTENT,
+        "delete contact with children: {b}"
+    );
+    let (s, _) = call(
+        pbx_api::test_app(),
+        &token,
+        "GET",
+        &format!("/api/v1/contacts/{cid}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "deleted contact gone");
 }

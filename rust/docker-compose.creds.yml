@@ -1,0 +1,27 @@
+# Local-credential overlay for the live stack (NOT for commit — sources
+# carry the live-stack rotation secret, all git-ignored).
+#
+# Why: release pbx-api fail-closed 401s factory ClueCon Basic auth, so the
+# stock FS confs (gateway-credentials freeswitch:ClueCon, event_socket
+# password ClueCon) can never authenticate. These nested mounts shadow only
+# the three credential-carrying files with copies generated from the live
+# .env (FS_XML_PASSWORD / FS_ESL_PASSWORD):
+#   sh: cd rust/tests/sipp/load
+#     sed "s/__FS_XML_PASSWORD__/$FS_XML_PASSWORD/" xml_curl.load.conf.xml.tpl > xml_curl.load.conf.xml
+#     sed "s/__FS_XML_PASSWORD__/$FS_XML_PASSWORD/" xml_cdr.load.conf.xml.tpl > xml_cdr.load.conf.xml
+#     sed "s/value=\"ClueCon\"/value=\"$FS_ESL_PASSWORD\"/" \
+#       ../../../../docker/freeswitch/conf/autoload_configs/event_socket.conf.xml > event_socket.load.conf.xml
+#
+# Usage (from repo root, always BEHIND live-compose.yml):
+#   docker compose --env-file .env -f rust/live-compose.yml \
+#     -f rust/docker-compose.frontend.yml -f rust/docker-compose.creds.yml \
+#     up -d db rust-api freeswitch frontend
+#
+# Paths mirror rust/live-load.compose.yml (relative to THIS file's dir).
+
+services:
+  freeswitch:
+    volumes:
+      - ./tests/sipp/load/xml_curl.load.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      - ./tests/sipp/load/xml_cdr.load.conf.xml:/etc/freeswitch/autoload_configs/xml_cdr.conf.xml:ro
+      - ./tests/sipp/load/event_socket.load.conf.xml:/etc/freeswitch/autoload_configs/event_socket.conf.xml:ro

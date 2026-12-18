@@ -2,7 +2,12 @@
 //!
 //! Order: models → schemas → handlers → xml.
 
-use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
+use axum::{
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Extension, Json, Router,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, Set,
 };
@@ -75,6 +80,29 @@ struct GreetingCreate {
 }
 
 // ---- handlers ----
+#[derive(Debug, Default, Deserialize)]
+struct PlaybackQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+fn wants_download(q: &PlaybackQuery) -> bool {
+    q.download
+        .as_deref()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 /// PHP ground truth (`voicemail_edit.php`): `is_numeric($voicemail_id)` —
 /// numeric, any length. The old 2-7-digit rule came from Python.
 fn valid_mailbox(s: &str) -> bool {
@@ -761,6 +789,25 @@ async fn msg_or_404(
         .unwrap_or(None)
 }
 
+async fn get_message(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "voicemail_view") {
+        return (s, j).into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::domain(&claims);
+    match msg_or_404(db, domain, id, mid).await {
+        Some(r) => (StatusCode::OK, Json(ser_msg(&r))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Message not found"})),
+        )
+            .into_response(),
+    }
+}
+
 #[tracing::instrument(skip(payload), fields(mid = %mid))]
 async fn patch_message(
     Extension(claims): Extension<pbx_core::auth::Claims>,
@@ -781,13 +828,81 @@ async fn patch_message(
         )
             .into_response();
     };
+    let now_epoch = chrono::Utc::now().timestamp();
+    let existing_read_epoch = r.read_epoch;
+    let explicit_read_epoch =
+        payload
+            .get("read_epoch")
+            .map(|v| if v.is_null() { None } else { json_i64(v) });
     let mut am: voicemail_messages::ActiveModel = r.into();
-    if let Some(v) = payload.get("file_name").and_then(|v| v.as_str()) {
-        am.file_name = Set(Some(v.to_owned()));
+
+    for key in [
+        "file_name",
+        "caller_id_name",
+        "caller_id_number",
+        "message_priority",
+        "message_transcription",
+    ] {
+        if let Some(v) = payload.get(key) {
+            let new_val = if v.is_null() {
+                None
+            } else {
+                v.as_str().map(str::to_owned)
+            };
+            match key {
+                "file_name" => am.file_name = Set(new_val),
+                "caller_id_name" => am.caller_id_name = Set(new_val),
+                "caller_id_number" => am.caller_id_number = Set(new_val),
+                "message_priority" => am.message_priority = Set(new_val),
+                "message_transcription" => am.message_transcription = Set(new_val),
+                _ => {}
+            }
+        }
     }
-    if let Some(v) = payload.get("message_length").and_then(|v| v.as_i64()) {
-        am.message_length = Set(Some(v as i32));
+    if let Some(v) = payload.get("message_length") {
+        if v.is_null() {
+            am.message_length = Set(None);
+        } else if let Some(n) = json_i64(v) {
+            am.message_length = Set(Some(n as i32));
+        }
     }
+
+    // Read/unread parity: `read` stamps read_epoch if not already set;
+    // `saved` and `unread` clear it. Other status strings are stored as-is.
+    let mut derived_read_epoch: Option<Option<i64>> = None;
+    if let Some(status_val) = payload.get("message_status") {
+        let status_norm = status_val
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        match status_norm.as_deref() {
+            Some("read") => {
+                am.message_status = Set(Some("read".to_owned()));
+                derived_read_epoch = Some(Some(existing_read_epoch.unwrap_or(now_epoch)));
+            }
+            Some("saved") => {
+                am.message_status = Set(Some("saved".to_owned()));
+                derived_read_epoch = Some(None);
+            }
+            Some("unread") => {
+                am.message_status = Set(Some("unread".to_owned()));
+                derived_read_epoch = Some(None);
+            }
+            Some(other) => {
+                am.message_status = Set(Some(other.to_owned()));
+            }
+            None => {
+                am.message_status = Set(None);
+                derived_read_epoch = Some(None);
+            }
+        }
+    }
+    if let Some(explicit) = explicit_read_epoch {
+        am.read_epoch = Set(explicit);
+    } else if let Some(derived) = derived_read_epoch {
+        am.read_epoch = Set(derived);
+    }
+
     match am.update(db).await {
         Ok(r) => (StatusCode::OK, Json(ser_msg(&r))).into_response(),
         Err(e) => {
@@ -833,10 +948,14 @@ async fn delete_message(
     }
 }
 
-async fn playback_message(
-    Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
-) -> impl IntoResponse {
+async fn serve_message_media(
+    claims: pbx_core::auth::Claims,
+    id: uuid::Uuid,
+    mid: uuid::Uuid,
+    force_download: bool,
+    q: PlaybackQuery,
+    req_headers: HeaderMap,
+) -> axum::response::Response {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "voicemail_view") {
         return (s, j).into_response();
     }
@@ -849,6 +968,34 @@ async fn playback_message(
         )
             .into_response();
     };
+    if let Some(bytes) = crate::media::resolve_media_bytes(
+        r.message_base64.as_deref(),
+        r.file_name.as_deref(),
+        "VOICEMAIL_DIR",
+        crate::media::DEFAULT_VOICEMAIL_ROOT,
+    ) {
+        let filename = r
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("message-{mid}.wav"));
+        let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        return crate::media::audio_response(
+            bytes,
+            Some(&filename),
+            force_download || wants_download(&q),
+            range,
+        );
+    }
+    if force_download {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Message media not found"})),
+        )
+            .into_response();
+    }
     let Some(f) = r.file_name else {
         return (
             StatusCode::NOT_FOUND,
@@ -865,6 +1012,24 @@ async fn playback_message(
         })),
     )
         .into_response()
+}
+
+async fn playback_message(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_message_media(claims, id, mid, false, q, headers).await
+}
+
+async fn download_message(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path((id, mid)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_message_media(claims, id, mid, true, q, headers).await
 }
 
 // ---- options ----
@@ -1432,6 +1597,81 @@ async fn delete_greeting(
     }
 }
 
+async fn serve_greeting_media(
+    claims: pbx_core::auth::Claims,
+    id: uuid::Uuid,
+    force_download: bool,
+    q: PlaybackQuery,
+    req_headers: HeaderMap,
+) -> axum::response::Response {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "voicemail_view") {
+        return (s, j).into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::domain(&claims);
+    let Some(r) = greeting_or_404(db, domain, id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Greeting not found"})),
+        )
+            .into_response();
+    };
+    let Some(bytes) = crate::media::resolve_media_bytes(
+        r.greeting_base64.as_deref(),
+        r.greeting_filename.as_deref(),
+        "VOICEMAIL_DIR",
+        crate::media::DEFAULT_VOICEMAIL_ROOT,
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "Greeting media not found"})),
+        )
+            .into_response();
+    };
+    let filename = r
+        .greeting_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let name = r.greeting_name.trim();
+            if name.is_empty() {
+                None
+            } else if name.contains('.') {
+                Some(name.to_owned())
+            } else {
+                Some(format!("{name}.wav"))
+            }
+        })
+        .unwrap_or_else(|| "greeting.wav".to_owned());
+    let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    crate::media::audio_response(
+        bytes,
+        Some(&filename),
+        force_download || wants_download(&q),
+        range,
+    )
+}
+
+async fn playback_greeting(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_greeting_media(claims, id, false, q, headers).await
+}
+
+async fn download_greeting(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    axum::extract::Query(q): axum::extract::Query<PlaybackQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    serve_greeting_media(claims, id, true, q, headers).await
+}
+
 // ---- xml ----
 pub fn build_voicemail_directory_xml(mailbox: &str, password: &str, domain: &str) -> String {
     format!(
@@ -1454,11 +1694,17 @@ pub fn voicemails_router() -> Router {
         )
         .route(
             "/api/v1/voicemails/{id}/messages/{mid}",
-            axum::routing::patch(patch_message).delete(delete_message),
+            axum::routing::get(get_message)
+                .patch(patch_message)
+                .delete(delete_message),
         )
         .route(
             "/api/v1/voicemails/{id}/messages/{mid}/playback",
             axum::routing::get(playback_message),
+        )
+        .route(
+            "/api/v1/voicemails/{id}/messages/{mid}/download",
+            axum::routing::get(download_message),
         )
         .route(
             "/api/v1/voicemails/{id}/options",
@@ -1482,6 +1728,14 @@ pub fn voicemails_router() -> Router {
             axum::routing::get(get_greeting)
                 .patch(patch_greeting)
                 .delete(delete_greeting),
+        )
+        .route(
+            "/api/v1/voicemail_greetings/{id}/playback",
+            axum::routing::get(playback_greeting),
+        )
+        .route(
+            "/api/v1/voicemail_greetings/{id}/download",
+            axum::routing::get(download_greeting),
         )
         // Singular alias: plugin manifest route is `/voicemail`
         // (ground truth `plugins/voicemail/manifest.toml`); core wins

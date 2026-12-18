@@ -4,8 +4,12 @@
     <profile name="external">
       <settings>
         <param name="sip-ip" value="0.0.0.0"/>
-        <param name="ext-sip-ip" value="192.168.1.108"/>
-        <param name="ext-rtp-ip" value="192.168.1.108"/>
+        <!-- 192.168.100.139: replaced by rust/setup-fs-creds.sh from .env LAN_IP.
+             Stock $${local_ip_v4} does NOT expand here (used literally and
+             the profile fails to start), so the setup script stamps the
+             host LAN IP at deploy time. -->
+        <param name="ext-sip-ip" value="192.168.100.139"/>
+        <param name="ext-rtp-ip" value="192.168.100.139"/>
         <param name="rtp-ip" value="0.0.0.0"/>
         <param name="sip-port" value="5080"/>
         <param name="dialplan" value="XML"/>
@@ -27,12 +31,19 @@
     <profile name="internal">
       <settings>
         <param name="sip-ip" value="0.0.0.0"/>
-        <param name="ext-sip-ip" value="192.168.1.108"/>
-        <param name="ext-rtp-ip" value="192.168.1.108"/>
+        <!-- 192.168.100.139: replaced by rust/setup-fs-creds.sh from .env LAN_IP.
+             Stock $${local_ip_v4} does NOT expand here (used literally and
+             the profile fails to start), so the setup script stamps the
+             host LAN IP at deploy time. -->
+        <param name="ext-sip-ip" value="192.168.100.139"/>
+        <param name="ext-rtp-ip" value="192.168.100.139"/>
         <param name="rtp-ip" value="0.0.0.0"/>
         <param name="sip-port" value="5060"/>
         <param name="dialplan" value="XML"/>
-        <param name="context" value="internal"/>
+        <!-- Routed by pbx-api dialplans (local_extension bridge): the
+             api-rendered contexts are tenant domains + `default`, so the
+             profile hunt must land in `default`, never the profile name. -->
+        <param name="context" value="default"/>
         <param name="realm" value="internal"/>
         <param name="challenge-realm" value="auto_from"/>
         <param name="accept-blind-reg" value="false"/>
@@ -40,6 +51,10 @@
         <param name="rtp-timer-name" value="soft"/>
         <param name="enable-100rel" value="false"/>
         <param name="disable-register" value="false"/>
+        <!-- Host-hairpin guard: 2222-style clients on the server host arrive
+             SNAT'd via the docker gateway, and auto-adjust then blackholes
+             FS->client RTP. Trust SDP on this flat LAN instead. -->
+        <param name="disable-rtp-auto-adjust" value="true"/>
         <param name="apply-inbound-acl" value="e2e-all"/>
         <param name="local-network-acl" value="localnet.auto"/>
         <param name="tls-sip-port" value="5061"/>

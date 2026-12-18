@@ -16,8 +16,15 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::collections::HashMap;
 
 async fn logs_list(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["log_view", "system_view_support", "operator_panel_view"],
+    ) {
+        return (s, j).into_response();
+    }
     let lines: usize = q
         .get("lines")
         .and_then(|v| v.parse().ok())
@@ -71,9 +78,18 @@ async fn logs_list(
         "total": total,
         "source": if total > 3 { "esl" } else { "mock" },
     }))
+    .into_response()
 }
 
-async fn freeswitch_logs() -> Json<serde_json::Value> {
+async fn freeswitch_logs(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["log_view", "system_view_support", "operator_panel_view"],
+    ) {
+        return (s, j).into_response();
+    }
     let client = RealEs::from_env();
     // One `sofia status` round-trip: parse the same reply (was: two —
     // `api` + `sofia_status()` re-issuing the command).
@@ -111,6 +127,7 @@ async fn freeswitch_logs() -> Json<serde_json::Value> {
             "error": error,
         },
     }))
+    .into_response()
 }
 
 pub fn logs_router() -> Router {

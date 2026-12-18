@@ -384,16 +384,26 @@ fn norm_mwi_account(v: Option<String>, domain: &str) -> Option<String> {
     }
 }
 
-/// FS directory compat-shim fallback (`fs_xml::single_user_document`):
-/// pre-domain rows carry the requested domain label in `dial_string`, and
-/// the shim resolves `extension + dial_string == requested domain`. Every
-/// create path populates `dial_string` with the domain label when the
-/// caller did not explicitly set one (removed by `fadb8f6`, restored here);
-/// otherwise newly created extensions resolve to empty-password shells in
-/// per-user directory fetches. Copy clones the source row, so it inherits
-/// the (already populated) value and needs no fallback.
-fn effective_dial_string(explicit: Option<String>, domain_label: &str) -> Option<String> {
-    explicit.or_else(|| Some(domain_label.to_owned()))
+/// `dial_string` population rule (`fs_xml::single_user_document`):
+/// explicit caller values always win; otherwise stamp the posted domain
+/// label ONLY when it names a different domain than the tenant (legacy
+/// pre-domain shim rows, resolved as `extension + dial_string == domain`).
+/// The normal path stays NULL: domain-scoped lookup covers the row, and a
+/// non-dialable `dial_string` would override the domain-level
+/// `sofia_contact` dial-string in the rendered directory, breaking the
+/// `user/` endpoint with CHAN_NOT_IMPLEMENTED.
+fn effective_dial_string(
+    explicit: Option<String>,
+    posted_label: Option<String>,
+    tenant_name: &str,
+) -> Option<String> {
+    match explicit {
+        Some(s) => Some(s),
+        None => match posted_label {
+            Some(l) if l != tenant_name => Some(l),
+            _ => None,
+        },
+    }
 }
 
 /// PHP `extension_edit.php` parity: `$limit = $settings->get('limit',
@@ -598,10 +608,7 @@ async fn create_extension(
         )
             .into_response();
     }
-    let domain_str = payload
-        .domain
-        .clone()
-        .unwrap_or_else(|| "example.com".to_owned());
+    let domain_label = payload.domain.clone().filter(|s| !s.trim().is_empty());
     let password = pbx_db::extensions::ensure_password(payload.password.as_deref());
     let caller_name = payload
         .effective_caller_id_name
@@ -639,6 +646,21 @@ async fn create_extension(
             )
                 .into_response();
         }
+    };
+    // Resolve the human domain label from the tenant row: the UI posts
+    // `domain_id` only, and a placeholder here used to stamp `user_context`
+    // with `example.com`, breaking FS routing for the whole tenant.
+    // (`find_by_id` needs the entity trait; the same import serves the
+    // extension queries below.)
+    let domain_str = match pbx_db::entities::domains::Entity::find_by_id(domain_id)
+        .one(&txn)
+        .await
+        .unwrap_or(None)
+    {
+        Some(d) => d.domain_name,
+        None => domain_label
+            .clone()
+            .unwrap_or_else(|| "example.com".to_owned()),
     };
     // PHP `extension_edit.php` parity: refuse the add when the domain is at
     // its `limit.extensions` cap (`message-maximum_extensions`).
@@ -712,6 +734,7 @@ async fn create_extension(
         force_ping: Set(payload.force_ping.unwrap_or(false)),
         dial_string: Set(effective_dial_string(
             payload.dial_string.clone(),
+            domain_label.clone(),
             &domain_str,
         )),
         do_not_disturb: Set(payload.do_not_disturb.unwrap_or(false)),
@@ -806,7 +829,11 @@ async fn create_extension(
             sip_bypass_media: payload.sip_bypass_media.clone(),
             absolute_codec_string: payload.absolute_codec_string.clone(),
             force_ping: payload.force_ping.unwrap_or(false),
-            dial_string: effective_dial_string(payload.dial_string.clone(), &domain_str),
+            dial_string: effective_dial_string(
+                payload.dial_string.clone(),
+                domain_label.clone(),
+                &domain_str,
+            ),
             do_not_disturb: payload.do_not_disturb.unwrap_or(false),
             forward_all_destination: payload.forward_all_destination.clone(),
             forward_all_enabled: payload.forward_all_enabled.unwrap_or(false),
@@ -1464,10 +1491,10 @@ async fn batch_create_extensions(
             sip_bypass_media: Set(item.sip_bypass_media.clone()),
             absolute_codec_string: Set(item.absolute_codec_string.clone()),
             force_ping: Set(item.force_ping.unwrap_or(false)),
-            dial_string: Set(effective_dial_string(
-                item.dial_string.clone(),
-                &claims.domain_id,
-            )),
+            // Legacy pre-domain import rows may carry an explicit dial_string;
+            // never stamp the tenant UUID as a label (not dialable, breaks
+            // the `user/` endpoint the same way a domain label would).
+            dial_string: Set(item.dial_string.clone()),
             do_not_disturb: Set(item.do_not_disturb.unwrap_or(false)),
             forward_all_destination: Set(item.forward_all_destination.clone()),
             forward_all_enabled: Set(item.forward_all_enabled.unwrap_or(false)),
@@ -1781,10 +1808,10 @@ async fn import_extensions(
             sip_bypass_media: Set(item.sip_bypass_media.clone()),
             absolute_codec_string: Set(item.absolute_codec_string.clone()),
             force_ping: Set(item.force_ping.unwrap_or(false)),
-            dial_string: Set(effective_dial_string(
-                item.dial_string.clone(),
-                &claims.domain_id,
-            )),
+            // Legacy pre-domain import rows may carry an explicit dial_string;
+            // never stamp the tenant UUID as a label (not dialable, breaks
+            // the `user/` endpoint the same way a domain label would).
+            dial_string: Set(item.dial_string.clone()),
             do_not_disturb: Set(item.do_not_disturb.unwrap_or(false)),
             forward_all_destination: Set(item.forward_all_destination.clone()),
             forward_all_enabled: Set(item.forward_all_enabled.unwrap_or(false)),
@@ -2016,13 +2043,37 @@ mod tests {
     }
 
     #[test]
-    fn dial_string_falls_back_to_domain_label_when_unset() {
-        // Regression (`fadb8f6` removal): create paths must populate
-        // `dial_string` with the domain label so the FS single-user
-        // directory shim (`extension + dial_string == requested domain`)
-        // resolves instead of returning an empty-password shell.
+    fn dial_string_stays_null_for_tenant_domain() {
+        // Normal path must NOT inherit a domain-label `dial_string`: a
+        // non-dialable value overrides the domain-level `sofia_contact`
+        // dial-string in the rendered directory and the `user/` endpoint
+        // then fails with CHAN_NOT_IMPLEMENTED. Domain-scoped lookup covers
+        // these rows.
         assert_eq!(
-            effective_dial_string(None, "xmltest.example.com"),
+            effective_dial_string(
+                None,
+                Some("tenant.example.com".to_owned()),
+                "tenant.example.com"
+            ),
+            None
+        );
+        assert_eq!(
+            effective_dial_string(None, None, "tenant.example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn dial_string_keeps_legacy_shim_for_foreign_label() {
+        // Pre-domain/foreign-label rows keep the shim stamp so the
+        // single-user directory lookup (`extension + dial_string == domain`)
+        // still resolves them.
+        assert_eq!(
+            effective_dial_string(
+                None,
+                Some("xmltest.example.com".to_owned()),
+                "tenant.example.com"
+            ),
             Some("xmltest.example.com".to_owned())
         );
     }
@@ -2033,7 +2084,11 @@ mod tests {
         // dial-plan value (e.g. `extension_parity_test`'s
         // `{leg_timeout=45}user/7101`) must survive untouched.
         assert_eq!(
-            effective_dial_string(Some("{leg_timeout=45}user/7101".to_owned()), "example.com"),
+            effective_dial_string(
+                Some("{leg_timeout=45}user/7101".to_owned()),
+                Some("example.com".to_owned()),
+                "example.com"
+            ),
             Some("{leg_timeout=45}user/7101".to_owned())
         );
     }
@@ -2102,12 +2157,14 @@ mod tests {
             status == StatusCode::CREATED || status == StatusCode::CONFLICT,
             "seed {ext}: {status} {body}"
         );
-        // The 201 echo must carry the populated dial_string (compat shim).
+        // The 201 echo carries the shim stamp only when the posted domain
+        // names a different domain than the tenant (legacy rows); the
+        // directory assertions below pin the lookup that covers new rows.
         if status == StatusCode::CREATED {
             assert_eq!(
                 body.get("dial_string").and_then(|v| v.as_str()),
                 Some(domain.as_str()),
-                "create must echo domain-label dial_string: {body}"
+                "foreign-label create must echo shim dial_string: {body}"
             );
         }
 

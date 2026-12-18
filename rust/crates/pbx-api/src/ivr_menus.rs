@@ -150,9 +150,19 @@ async fn create_ivr(
     };
     let id = crate::routing_db::new_uuid();
     let now = crate::routing_db::now();
-    // PHP mints the dialplan row alongside the menu.
-    let dp_id = crate::ring_groups::parse_dialplan_id(payload.dialplan_uuid.as_deref())
-        .unwrap_or_else(crate::ring_groups::new_dialplan_id);
+    // PHP mints the dialplan row alongside the menu (caller-supplied UUID
+    // only if it is owned by this domain / free).
+    let dp_id = match crate::ring_groups::resolve_supplied_dialplan(
+        db,
+        domain,
+        payload.dialplan_uuid.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => crate::ring_groups::new_dialplan_id(),
+        Err(e) => return e.into_response(),
+    };
     let ivr_name = payload.name.trim().to_owned();
     let ivr_number = payload.extension.clone().unwrap_or_default();
     let ivr_context = payload.context.clone();
@@ -383,6 +393,8 @@ async fn patch_ivr(
         )
             .into_response();
     };
+    let old_domain = r.domain_id;
+    let mut target_domain = old_domain;
     let mut am: ivr_menus::ActiveModel = r.into();
     // PHP `ivr_menu_domain` parity: perm holders may re-home the row
     // (UUID string) or globalize it (empty string); otherwise untouched.
@@ -400,9 +412,13 @@ async fn patch_ivr(
             .unwrap_or("");
         if raw.is_empty() {
             am.domain_id = Set(None);
+            target_domain = None;
         } else {
             match raw.parse::<uuid::Uuid>() {
-                Ok(id) => am.domain_id = Set(Some(id)),
+                Ok(id) => {
+                    am.domain_id = Set(Some(id));
+                    target_domain = Some(id);
+                }
                 Err(_) => {
                     tracing::warn!("ivr update rejected: domain_uuid must be a UUID or empty");
                     return (
@@ -463,7 +479,18 @@ async fn patch_ivr(
     set_int_opt!(max_failures);
     set_int_opt!(max_timeouts);
     set_int_opt!(digit_len);
-    set_str_opt!(dialplan_uuid);
+    if payload.get("dialplan_uuid").is_some() {
+        if let Some(raw) = payload.get("dialplan_uuid").and_then(|v| v.as_str()) {
+            match crate::ring_groups::resolve_supplied_dialplan(db, target_domain, Some(raw)).await
+            {
+                Ok(Some(id)) => am.dialplan_uuid = Set(Some(id.to_string())),
+                Ok(None) => am.dialplan_uuid = Set(None),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            am.dialplan_uuid = Set(None);
+        }
+    }
     set_str_opt!(parent_uuid);
     set_str_opt!(language);
     set_str_opt!(dialect);
@@ -484,6 +511,9 @@ async fn patch_ivr(
             // extension change re-points the number (PHP parity).
             let dp_id = crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref())
                 .unwrap_or_else(crate::ring_groups::new_dialplan_id);
+            if old_domain != r.domain_id {
+                crate::ring_groups::move_dialplan_domain(db, dp_id, old_domain, r.domain_id).await;
+            }
             if let Some(ext) = r.extension.clone().filter(|s| !s.trim().is_empty()) {
                 let spec = ivr_spec(
                     &r.name,
@@ -570,11 +600,12 @@ async fn delete_ivr(
             .into_response();
     };
     let dp_link = crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref());
+    let dp_domain = r.domain_id;
     let am: ivr_menus::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => {
             if let Some(dp) = dp_link {
-                crate::ring_groups::delete_app_dialplan(db, domain, dp).await;
+                crate::ring_groups::delete_app_dialplan(db, dp_domain, dp).await;
             } else {
                 propagate_ivr();
             }
@@ -606,13 +637,15 @@ fn ivr_spec(
     enabled: bool,
     description: Option<String>,
 ) -> crate::ring_groups::AppDialplan {
-    use crate::ring_groups::{fanout_action, AppDialplan, FanoutCondition, IVR_APP_UUID};
+    use crate::ring_groups::{
+        fanout_action, fanout_escape, AppDialplan, FanoutCondition, IVR_APP_UUID,
+    };
     let xml = format!(
         "<extension name=\"{}\" continue=\"false\" uuid=\"{}\">\n\t<condition field=\"destination_number\" expression=\"^{}$\">\n\t\t<action application=\"ring_ready\" data=\"\"/>\n\t\t<action application=\"sleep\" data=\"1000\"/>\n\t\t<action application=\"set\" data=\"hangup_after_bridge=true\"/>\n\t\t<action application=\"set\" data=\"ivr_menu_uuid={}\"/>\n\t\t<action application=\"lua\" data=\"ivr_menu.lua\"/>\n\t</condition>\n</extension>\n",
-        name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"),
-        dialplan_uuid,
-        extension,
-        ivr_uuid,
+        fanout_escape(name),
+        fanout_escape(&dialplan_uuid.to_string()),
+        fanout_escape(extension),
+        fanout_escape(ivr_uuid),
     );
     AppDialplan {
         name: name.to_owned(),
@@ -933,17 +966,20 @@ async fn get_ivr(
 // ---- xml ----
 // IVR dialplan fragment (menu entries → transfer actions).
 pub fn build_ivr_dialplan_xml(name: &str, options: &[(String, String, Option<String>)]) -> String {
+    use crate::ring_groups::fanout_escape;
     let entries = options
         .iter()
         .map(|(digits, action, param)| {
             format!(
-                "<entry digits=\"{digits}\" action=\"{action}\" param=\"{}\"/>",
-                param.clone().unwrap_or_default()
+                "<entry digits=\"{}\" action=\"{}\" param=\"{}\"/>",
+                fanout_escape(digits),
+                fanout_escape(action),
+                fanout_escape(param.as_deref().unwrap_or_default())
             )
         })
         .collect::<Vec<_>>()
         .join("");
-    format!("<menu name=\"{name}\">{entries}</menu>")
+    format!("<menu name=\"{}\">{entries}</menu>", fanout_escape(name))
 }
 
 pub fn ivr_menus_router() -> Router {
@@ -982,5 +1018,17 @@ mod tests {
             )],
         );
         assert!(xml.contains("main") && xml.contains("digits=\"1\"") && xml.contains("1001"));
+    }
+
+    #[test]
+    fn ivr_xml_escapes_attributes() {
+        let xml = build_ivr_dialplan_xml(
+            "m\"<x>",
+            &[("1".to_owned(), "a&b".to_owned(), Some("p'q".to_owned()))],
+        );
+        assert!(!xml.contains("<x>"));
+        assert!(xml.contains("&quot;&lt;x&gt;"));
+        assert!(xml.contains("a&amp;b"));
+        assert!(xml.contains("p&apos;q"));
     }
 }

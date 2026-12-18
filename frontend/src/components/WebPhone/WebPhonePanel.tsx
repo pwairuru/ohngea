@@ -4,7 +4,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "../ui/tabs";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
-import { useWebPhone } from "../../context/WebPhoneContext";
+import { useWebPhone, validateWssUrl } from "../../context/WebPhoneContext";
 import { apiFetch } from "../../lib/api";
 import { HistoryView } from "./HistoryView";
 import { ContactsView } from "./ContactsView";
@@ -110,19 +110,26 @@ export function WebPhonePanel({open, onOpenChange, embedded}:{open:boolean; onOp
 
   async function handleSave(){
     if (!form.useExtension) {
-      const urlToValidate = form.wss_url || settings?.wss_url || "";
-      if (urlToValidate && !urlToValidate.startsWith("wss://") && !urlToValidate.startsWith("ws://")) {
-        setError("WSS URL must start with wss:// or ws://");
-        return;
-      }
-      if (urlToValidate.startsWith("ws://") && !urlToValidate.includes("localhost") && !urlToValidate.includes("127.0.0.1")) {
-        setError("ws:// only allowed for localhost — use wss:// for production");
-        return;
+      const urlToValidate = (form.wss_url || settings?.wss_url || "").trim();
+      if (urlToValidate) {
+        const validationError = validateWssUrl(urlToValidate);
+        if (validationError) {
+          setError(validationError);
+          return;
+        }
       }
     } else {
       if (!form.extension) {
         setError("Please select an extension");
         return;
+      }
+      const configuredUrl = String(settings?.wss_url || "").trim();
+      if (configuredUrl) {
+        const validationError = validateWssUrl(configuredUrl);
+        if (validationError) {
+          setError(validationError);
+          return;
+        }
       }
     }
     setLoading(true); setError(null);
@@ -187,7 +194,7 @@ export function WebPhonePanel({open, onOpenChange, embedded}:{open:boolean; onOp
               {(settings?.auth_mode==="extension" || (settings?.auth_mode==="both" && form.useExtension)) ? (
                 <>
                   <Label>Extension</Label>
-                  <select data-testid="ext-select" value={form.extension} onChange={e=>setForm(f=>({...f,extension:e.target.value}))} className="border rounded px-3 py-2 min-h-[44px]">
+                  <select data-testid="ext-select" value={form.extension} onChange={e=>setForm(f=>({...f,extension:e.target.value}))} className="border border-input bg-background text-foreground rounded-md px-3 py-2 min-h-[44px] ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <option value="">Select extension</option>
                     {extList.map((e:any)=><option key={e.extension_uuid} value={e.extension}>{e.extension} — {e.effective_caller_id_name}</option>)}
                   </select>

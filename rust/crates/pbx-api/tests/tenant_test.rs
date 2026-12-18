@@ -111,6 +111,73 @@ async fn invalid_token_is_401() {
 }
 
 #[tokio::test]
+async fn mfa_pending_token_cannot_reach_tenant_or_xml_routes() {
+    // encode_mfa_token is the pre-auth challenge (permissions=[mfa:pending]).
+    let token = pbx_core::auth::encode_mfa_token(
+        "00000000-0000-0000-0000-000000000001",
+        "default",
+        "admin",
+    );
+    for path in [
+        "/api/v1/extensions",
+        "/api/v1/plugins",
+        "/api/internal/freeswitch/xml?section=directory&key_value=default",
+    ] {
+        let app = pbx_api::test_app();
+        let res = app
+            .oneshot(
+                Request::get(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "path {path}");
+    }
+}
+
+#[tokio::test]
+async fn fs_xml_bearer_requires_platform_admin() {
+    // A regular authenticated tenant token must not be able to pull the
+    // directory (SIP/voicemail passwords) or configuration XML; the switch
+    // authenticates via the Basic FS service identity instead.
+    let limited = mint_token(
+        &uuid::Uuid::now_v7().to_string(),
+        "default",
+        &["extension_view", "cdr_view"],
+    );
+    let app = pbx_api::test_app();
+    let res = app
+        .oneshot(
+            Request::get("/api/internal/freeswitch/xml?section=directory&key_value=default")
+                .header("authorization", format!("Bearer {limited}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let admin = mint_token(
+        &uuid::Uuid::now_v7().to_string(),
+        "default",
+        &["superadmin"],
+    );
+    let app = pbx_api::test_app();
+    let res = app
+        .oneshot(
+            Request::get("/api/internal/freeswitch/xml?section=directory&key_value=default")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn valid_token_returns_envelope() {
     let token = login_token().await;
     let app = pbx_api::test_app();
@@ -173,7 +240,7 @@ async fn task2_bootstrap_scoping_and_delete() {
     let suffix = uuid::Uuid::now_v7().simple().to_string();
     let domain_a = format!("task2a-{suffix}");
     let boss = format!("boss-{suffix}");
-    let secret = "Secret123!";
+    let secret = "Secret123!456";
 
     // 1. bootstrap creates domain + seeds.
     let (s, v) = req(
@@ -314,6 +381,55 @@ async fn task2_bootstrap_scoping_and_delete() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+    // Bootstrap seeds the tenant's dialplans + SIP profiles and extension
+    // create upserts its linked mailbox; those stay blockers by design, so
+    // clear them explicitly before the cascade delete.
+    {
+        use pbx_db::entities::*;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let aid = uuid::Uuid::parse_str(&domain_a_id).unwrap();
+        let db = pbx_api::routing_db::conn().await;
+        let _ = dialplan_details::Entity::delete_many()
+            .filter(dialplan_details::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = dialplans::Entity::delete_many()
+            .filter(dialplans::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = sip_profile_settings::Entity::delete_many()
+            .filter(sip_profile_settings::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = sip_profile_domains::Entity::delete_many()
+            .filter(sip_profile_domains::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = sip_profiles::Entity::delete_many()
+            .filter(sip_profiles::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = voicemail_messages::Entity::delete_many()
+            .filter(voicemail_messages::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = voicemail_greetings::Entity::delete_many()
+            .filter(voicemail_greetings::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = voicemail_options::Entity::delete_many()
+            .filter(voicemail_options::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = voicemail_destinations::Entity::delete_many()
+            .filter(voicemail_destinations::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+        let _ = voicemails::Entity::delete_many()
+            .filter(voicemails::Column::DomainId.eq(aid))
+            .exec(db)
+            .await;
+    }
     let (s, _) = req(
         "DELETE",
         &format!("/api/v1/domains/{domain_a_id}"),

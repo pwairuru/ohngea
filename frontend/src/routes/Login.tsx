@@ -5,10 +5,11 @@ import { Button } from "../components/ui/button";
 import { toast, toastError } from "../lib/toast";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
+import { notifyAuthChanged } from "../lib/api";
 
 export function Login() {
   const nav = useNavigate();
-  const [form, setForm] = React.useState({ username: "admin", password: "admin", domain: "" });
+  const [form, setForm] = React.useState({ username: "", password: "", domain: "" });
   const [error, setError] = React.useState("");
   const [checking, setChecking] = React.useState(true);
 
@@ -62,6 +63,8 @@ export function Login() {
       localStorage.setItem("token", token);
       // also store domain for convenience
       if (form.domain) localStorage.setItem("domain", form.domain);
+      if (data.domain_id) localStorage.setItem("domain_id", data.domain_id);
+      notifyAuthChanged(true);
       nav("/");
     } catch (err: any) {
       setError(err.message || "Login failed");

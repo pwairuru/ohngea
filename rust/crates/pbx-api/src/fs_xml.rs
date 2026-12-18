@@ -5,7 +5,11 @@
 //! Cache sits in front of the SeaORM/postgres render; `invalidate_cache`
 //! is the invalidation hook vars PATCH/DELETE already call.
 
-use axum::{http::StatusCode, response::IntoResponse, Extension as AxExtension, Router};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Extension as AxExtension, Router,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -73,7 +77,7 @@ fn local_hostname() -> String {
 /// Enriched per lua `directory.lua` + PHP `extension.php`: joins
 /// `voicemails` (on alias-or-extension) and enabled
 /// `extension_settings` rows per extension.
-async fn domain_document(domain: &str) -> String {
+async fn domain_document(domain: &str, tenant_scope: Option<uuid::Uuid>) -> String {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let domain_id = match pbx_db::entities::domains::Entity::find()
@@ -82,8 +86,11 @@ async fn domain_document(domain: &str) -> String {
         .await
         .unwrap_or(None)
     {
-        Some(d) => d.domain_id,
-        None => return pbx_fs::xml::build_directory_xml_multi(domain, &[]),
+        // Tenant bearer callers may only fetch their own directory. A
+        // requested foreign (or unknown) domain renders an empty shell so
+        // one tenant can never read another tenant's extension passwords.
+        Some(d) if tenant_scope.is_none() || tenant_scope == Some(d.domain_id) => d.domain_id,
+        _ => return pbx_fs::xml::build_directory_xml_multi(domain, &[]),
     };
     let rows = pbx_db::entities::extensions::Entity::find()
         .filter(pbx_db::entities::extensions::Column::DomainId.eq(domain_id))
@@ -240,7 +247,11 @@ fn directory_user_from_row(
 /// Strict tenant scoping first (`domain_id` + extension-or-alias); legacy
 /// compat shim second (pre-domain rows carry the requested domain in
 /// `dial_string`). Unknown user/domain → None (bare-shell fallback).
-async fn single_user_document(domain: &str, user: &str) -> Option<String> {
+async fn single_user_document(
+    domain: &str,
+    user: &str,
+    tenant_scope: Option<uuid::Uuid>,
+) -> Option<String> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     if let Some(dom) = pbx_db::entities::domains::Entity::find()
@@ -249,6 +260,9 @@ async fn single_user_document(domain: &str, user: &str) -> Option<String> {
         .await
         .unwrap_or(None)
     {
+        if tenant_scope.is_some() && tenant_scope != Some(dom.domain_id) {
+            return None;
+        }
         let row = pbx_db::entities::extensions::Entity::find()
             .filter(pbx_db::entities::extensions::Column::DomainId.eq(dom.domain_id))
             .filter(
@@ -266,13 +280,15 @@ async fn single_user_document(domain: &str, user: &str) -> Option<String> {
     }
     // Legacy shim: rows created before the domain existed carry the
     // requested domain label in `dial_string` (extensions compat shim).
-    let row = pbx_db::entities::extensions::Entity::find()
+    // Tenant-scoped callers may only resolve rows they own.
+    let mut legacy = pbx_db::entities::extensions::Entity::find()
         .filter(pbx_db::entities::extensions::Column::Extension.eq(user.to_owned()))
         .filter(pbx_db::entities::extensions::Column::DialString.eq(domain.to_owned()))
-        .filter(pbx_db::entities::extensions::Column::Enabled.eq(true))
-        .one(db)
-        .await
-        .unwrap_or(None);
+        .filter(pbx_db::entities::extensions::Column::Enabled.eq(true));
+    if let Some(scope) = tenant_scope {
+        legacy = legacy.filter(pbx_db::entities::extensions::Column::DomainId.eq(scope));
+    }
+    let row = legacy.one(db).await.unwrap_or(None);
     match row {
         Some(r) => {
             let did = r.domain_id;
@@ -314,7 +330,11 @@ async fn enriched_doc_for_row(
 /// Full-domain dialplan document: every enabled dialplan with its ordered
 /// details, grouped by context (PHP `dialplan_xml.php` parity). Falls back
 /// to the static skeleton when the DB has no rows.
-async fn dialplan_document_for_domain(claims_domain: &str, fallback_ctx: &str) -> String {
+async fn dialplan_document_for_domain(
+    claims_domain: &str,
+    fallback_ctx: &str,
+    fs_service: bool,
+) -> String {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let mut domain_id = match claims_domain.parse::<uuid::Uuid>() {
@@ -342,7 +362,7 @@ async fn dialplan_document_for_domain(claims_domain: &str, fallback_ctx: &str) -
     // minted claims with nil-UUID tenant. Resolve the real tenant from the
     // hunt context (usually the domain name) so POST dialplan hunts serve rows
     // instead of the skeleton. JWT path keeps strict claims scoping.
-    if domain_id.is_nil() {
+    if domain_id.is_nil() && fs_service {
         if let Ok(Some(d)) = pbx_db::entities::domains::Entity::find()
             .filter(pbx_db::entities::domains::Column::DomainName.eq(fallback_ctx.to_owned()))
             .one(db)
@@ -357,7 +377,10 @@ async fn dialplan_document_for_domain(claims_domain: &str, fallback_ctx: &str) -
     // Last-chance: if scoped rows are empty but the hunt context names a real
     // domain, serve that domain (covers FS POST where claims were nil).
     let doc = dialplan_document(&domain_id, fallback_ctx).await;
-    if doc.contains("local_extension") && fallback_ctx.contains('.') {
+    // Only the switch's Basic/service identity (which cannot name a tenant
+    // in its claims) may resolve a hunt context to another domain. A tenant
+    // bearer token stays strictly on its own dialplan rows.
+    if fs_service && doc.contains("local_extension") && fallback_ctx.contains('.') {
         if let Ok(Some(d)) = pbx_db::entities::domains::Entity::find()
             .filter(pbx_db::entities::domains::Column::DomainName.eq(fallback_ctx.to_owned()))
             .one(db)
@@ -880,7 +903,115 @@ async fn render_configuration(
     if key_value.contains("local_stream.conf") {
         return serve_local_stream_conf(tenant).await;
     }
+    if key_value.contains("translate.conf") {
+        return serve_translate_conf(tenant).await;
+    }
     Some(pbx_fs::xml::build_configuration_xml(key_value, key_value))
+}
+
+/// `translate.conf` from enabled number-translation rows (PHP
+/// `translate.conf.lua` parity). Tenant scope filters own rows; the FS
+/// service identity (`None`) sees all enabled rows. `None` when empty
+/// (empty-doc deny, never cached).
+async fn serve_translate_conf(tenant: Option<uuid::Uuid>) -> Option<String> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    let db = crate::routing_db::conn().await;
+    let mut q = pbx_db::entities::number_translations::Entity::find()
+        .filter(pbx_db::entities::number_translations::Column::NumberTranslationEnabled.eq(true));
+    if let Some(t) = tenant {
+        q = q.filter(pbx_db::entities::number_translations::Column::DomainId.eq(t));
+    }
+    let rows = q
+        .order_by_asc(pbx_db::entities::number_translations::Column::NumberTranslationName)
+        .all(db)
+        .await
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return None;
+    }
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|r| r.number_translation_uuid.clone())
+        .collect();
+    let details = pbx_db::entities::number_translation_details::Entity::find()
+        .filter(
+            pbx_db::entities::number_translation_details::Column::NumberTranslationUuid.is_in(ids),
+        )
+        .order_by_asc(
+            pbx_db::entities::number_translation_details::Column::NumberTranslationDetailOrder,
+        )
+        .all(db)
+        .await
+        .unwrap_or_default();
+    let profiles: Vec<pbx_fs::config::TranslateProfileInput> = rows
+        .iter()
+        .map(|r| pbx_fs::config::TranslateProfileInput {
+            name: r.number_translation_name.clone(),
+            description: r.number_translation_description.clone().unwrap_or_default(),
+            rules: details
+                .iter()
+                .filter(|d| d.number_translation_uuid == r.number_translation_uuid)
+                .filter(|d| !d.number_translation_detail_regex.trim().is_empty())
+                .map(|d| pbx_fs::config::TranslateRuleInput {
+                    regex: d.number_translation_detail_regex.clone(),
+                    replace: d.number_translation_detail_replace.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    Some(pbx_fs::config::build_translate_xml(&profiles))
+}
+
+/// `languages` section document for one phrase macro (PHP
+/// `languages.lua` parity): phrase must be enabled, language-matched and in
+/// the caller's tenant scope; details are ordered and emitted as phrase
+/// actions. `None` when no matching macro/details (404, never cached).
+async fn serve_languages_section(
+    tenant: Option<uuid::Uuid>,
+    language: &str,
+    macro_name: &str,
+    sounds_dir: &str,
+) -> Option<String> {
+    use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
+    if macro_name.parse::<uuid::Uuid>().is_err() || language.trim().is_empty() {
+        return None;
+    }
+    let db = crate::routing_db::conn().await;
+    let mut pq = pbx_db::entities::phrases::Entity::find()
+        .filter(pbx_db::entities::phrases::Column::PhraseUuid.eq(macro_name.to_owned()))
+        .filter(pbx_db::entities::phrases::Column::PhraseEnabled.eq(true))
+        .filter(pbx_db::entities::phrases::Column::PhraseLanguage.eq(language.to_owned()));
+    if let Some(t) = tenant {
+        pq = pq.filter(
+            Condition::any()
+                .add(pbx_db::entities::phrases::Column::DomainId.eq(t))
+                .add(pbx_db::entities::phrases::Column::DomainId.is_null()),
+        );
+    }
+    pq.one(db).await.unwrap_or(None)?;
+    let mut dq = pbx_db::entities::phrase_details::Entity::find()
+        .filter(pbx_db::entities::phrase_details::Column::PhraseUuid.eq(macro_name.to_owned()));
+    if let Some(t) = tenant {
+        dq = dq.filter(pbx_db::entities::phrase_details::Column::DomainId.eq(t));
+    }
+    let details = dq
+        .order_by_asc(pbx_db::entities::phrase_details::Column::PhraseDetailOrder)
+        .all(db)
+        .await
+        .unwrap_or_default();
+    if details.is_empty() {
+        return None;
+    }
+    let actions: Vec<pbx_fs::config::PhraseActionInput> = details
+        .iter()
+        .map(|d| pbx_fs::config::PhraseActionInput {
+            function: d.phrase_detail_function.clone().unwrap_or_default(),
+            data: d.phrase_detail_data.clone().unwrap_or_default(),
+        })
+        .collect();
+    Some(pbx_fs::config::build_languages_xml(
+        language, sounds_dir, macro_name, &actions,
+    ))
 }
 
 /// FS service identity (the mod_xml_curl Basic path in
@@ -1530,6 +1661,7 @@ where
 async fn fs_xml_handler(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     // Per-request tenant scoping for RLS (no-op on sqlite unit tests).
@@ -1591,13 +1723,24 @@ async fn fs_xml_handler(
                 Some((u, d)) => (u.to_owned(), d.to_owned()),
                 None => (String::new(), key_value.clone()),
             };
-            let key = format!("directory:{domain}:{user}");
+            // Tenant bearer tokens are confined to their own tenant; only
+            // the Basic FS service identity gets the cross-domain view the
+            // switch needs for REGISTER lookups.
+            let fs_service = is_fs_service(&claims);
+            let scope_uuid = crate::routing_db::domain(&claims);
+            let tenant_scope = if fs_service { None } else { Some(scope_uuid) };
+            let scope_key = if fs_service {
+                "fs".to_owned()
+            } else {
+                scope_uuid.to_string()
+            };
+            let key = format!("directory:{scope_key}:{domain}:{user}");
             let doc = cached_or_render_async(&key, || async {
                 if user.is_empty() {
-                    return domain_document(&domain).await;
+                    return domain_document(&domain, tenant_scope).await;
                 }
                 // Enriched per-user document (voicemail + settings joins).
-                match single_user_document(&domain, &user).await {
+                match single_user_document(&domain, &user, tenant_scope).await {
                     Some(doc) => doc,
                     // IP fallback: unknown user still renders a shell with the domain.
                     None => pbx_fs::xml::build_directory_xml(&domain, &user),
@@ -1622,9 +1765,10 @@ async fn fs_xml_handler(
                 .unwrap_or_else(|| key_value.clone());
             // key_value is the requested context; rows scope by tenant domain.
             let claims_domain = claims.domain_id.clone();
+            let fs_service = is_fs_service(&claims);
             let key = format!("dialplan:{claims_domain}:{hunt_ctx}");
             let doc = cached_or_render_async(&key, || async move {
-                dialplan_document_for_domain(&claims_domain, &hunt_ctx).await
+                dialplan_document_for_domain(&claims_domain, &hunt_ctx, fs_service).await
             })
             .await;
             (
@@ -1685,6 +1829,79 @@ async fn fs_xml_handler(
                 None => (
                     StatusCode::NOT_FOUND,
                     JsonNotFound(serde_json::json!({"detail": "no configuration rows for tenant"})),
+                )
+                    .into_response(),
+            }
+        }
+        "languages" => {
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+            // mod_xml_curl sends lang/macro_name as form fields (query wins
+            // when present); some builds use HTTP headers.
+            let pick = |names: &[&str]| -> String {
+                for n in names {
+                    if let Some(v) = params
+                        .get(*n)
+                        .or_else(|| body_params.get(*n))
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        return v.to_owned();
+                    }
+                    if let Some(v) = headers
+                        .get(*n)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return v.to_owned();
+                    }
+                }
+                String::new()
+            };
+            let language = pick(&["lang", "language"]);
+            let macro_name = pick(&["macro_name", "macro", "key_value"]);
+            let fs_service = is_fs_service(&claims);
+            let tenant_scope = if fs_service {
+                // Basic FS requests carry the domain in headers/form fields;
+                // resolve it by name when present, else global view.
+                let dname = pick(&[
+                    "domain_name",
+                    "domain",
+                    "variable_domain_name",
+                    "sip_from_host",
+                ]);
+                match pbx_db::entities::domains::Entity::find()
+                    .filter(pbx_db::entities::domains::Column::DomainName.eq(dname))
+                    .one(crate::routing_db::conn().await)
+                    .await
+                    .unwrap_or(None)
+                {
+                    Some(d) => Some(d.domain_id),
+                    None => None,
+                }
+            } else {
+                Some(crate::routing_db::domain(&claims))
+            };
+            let scope_key = tenant_scope
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "fs".to_owned());
+            let sounds_dir = std::env::var("FS_SOUNDS_DIR")
+                .unwrap_or_else(|_| "/usr/local/freeswitch/sounds".to_owned());
+            let key = format!("languages:{scope_key}:{language}:{macro_name}");
+            let doc = cached_or_render_optional(&key, || async {
+                serve_languages_section(tenant_scope, &language, &macro_name, &sounds_dir).await
+            })
+            .await;
+            match doc {
+                Some(doc) => (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                    doc,
+                )
+                    .into_response(),
+                None => (
+                    StatusCode::NOT_FOUND,
+                    JsonNotFound(serde_json::json!({"detail": "language macro not found"})),
                 )
                     .into_response(),
             }
@@ -2149,7 +2366,7 @@ mod dialplan_render_tests {
 mod a3_tenant_scope_tests {
     use super::*;
     use axum::http::StatusCode;
-    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
     /// Claims exactly as the auth paths mint them: Bearer carries the
     /// tenant UUID with its scoped perms; Basic (`require_fs_or_tenant`
@@ -2171,16 +2388,14 @@ mod a3_tenant_scope_tests {
         claims_with(domain, &["*"])
     }
 
-    async fn get_conf_as(claims: &pbx_core::auth::Claims, key_value: &str) -> (StatusCode, String) {
-        let params: HashMap<String, String> = [
-            ("section".to_owned(), "configuration".to_owned()),
-            ("key_value".to_owned(), key_value.to_owned()),
-        ]
-        .into_iter()
-        .collect();
+    async fn get_xml_params_as(
+        claims: &pbx_core::auth::Claims,
+        params: HashMap<String, String>,
+    ) -> (StatusCode, String) {
         let resp = fs_xml_handler(
             axum::Extension(claims.clone()),
             axum::extract::Query(params),
+            HeaderMap::new(),
             axum::body::Bytes::new(),
         )
         .await
@@ -2190,6 +2405,24 @@ mod a3_tenant_scope_tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn get_xml_as(
+        claims: &pbx_core::auth::Claims,
+        section: &str,
+        key_value: &str,
+    ) -> (StatusCode, String) {
+        let params: HashMap<String, String> = [
+            ("section".to_owned(), section.to_owned()),
+            ("key_value".to_owned(), key_value.to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        get_xml_params_as(claims, params).await
+    }
+
+    async fn get_conf_as(claims: &pbx_core::auth::Claims, key_value: &str) -> (StatusCode, String) {
+        get_xml_as(claims, "configuration", key_value).await
     }
 
     async fn get_conf(domain: &uuid::Uuid, key_value: &str) -> (StatusCode, String) {
@@ -2408,6 +2641,277 @@ mod a3_tenant_scope_tests {
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
         let _ = conference_profiles::Entity::delete_many()
             .filter(conference_profiles::Column::ProfileName.eq(prof_name))
+            .exec(db)
+            .await;
+        invalidate_cache();
+    }
+
+    async fn seed_extension(
+        db: &sea_orm::DatabaseConnection,
+        tenant: uuid::Uuid,
+        ext: &str,
+        password: &str,
+    ) -> uuid::Uuid {
+        use pbx_db::entities::extensions;
+        let id = uuid::Uuid::now_v7();
+        let now = chrono::Utc::now();
+        extensions::ActiveModel {
+            extension_uuid: Set(id),
+            domain_id: Set(tenant),
+            extension: Set(ext.to_owned()),
+            password: Set(Some(password.to_owned())),
+            effective_caller_id_name: Set(ext.to_owned()),
+            directory_visible: Set(true),
+            directory_exten_visible: Set(true),
+            call_screen_enabled: Set(false),
+            force_ping: Set(false),
+            do_not_disturb: Set(false),
+            forward_all_enabled: Set(false),
+            forward_busy_enabled: Set(false),
+            forward_no_answer_enabled: Set(false),
+            forward_user_not_registered_enabled: Set(false),
+            follow_me_enabled: Set(false),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed extension");
+        id
+    }
+
+    async fn seed_dialplan(
+        db: &sea_orm::DatabaseConnection,
+        tenant: uuid::Uuid,
+        name: &str,
+    ) -> uuid::Uuid {
+        use pbx_db::entities::dialplans;
+        let id = uuid::Uuid::now_v7();
+        let now = chrono::Utc::now();
+        dialplans::ActiveModel {
+            dialplan_uuid: Set(id),
+            name: Set(name.to_owned()),
+            context: Set("default".to_owned()),
+            enabled: Set(true),
+            domain_id: Set(Some(tenant)),
+            dialplan_continue: Set(false),
+            dialplan_order: Set(Some(100)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed dialplan");
+        id
+    }
+
+    /// Tenant bearer tokens must never read another tenant's directory
+    /// (extension passwords) or dialplan via the legacy domain-label
+    /// fallback. The Basic/service identity keeps the switch's global view.
+    #[tokio::test]
+    async fn directory_and_dialplan_confined_for_tenant_tokens() {
+        use pbx_db::entities::{dialplans, domains, extensions};
+        invalidate_cache();
+        let db = crate::routing_db::conn().await;
+        let tenant_a = uuid::Uuid::now_v7();
+        let tenant_b = uuid::Uuid::now_v7();
+        let dom_a = format!("{}.example.com", uniq("a3dirA"));
+        let dom_b = format!("{}.example.com", uniq("a3dirB"));
+        ensure_domain(db, tenant_a, &dom_a).await;
+        ensure_domain(db, tenant_b, &dom_b).await;
+        let ext_a = format!("9{}", &uuid::Uuid::now_v7().simple().to_string()[..6]);
+        let ext_b = format!("8{}", &uuid::Uuid::now_v7().simple().to_string()[..6]);
+        let pw_a = uniq("pwA");
+        let pw_b = uniq("pwB");
+        let ext_a_id = seed_extension(db, tenant_a, &ext_a, &pw_a).await;
+        let ext_b_id = seed_extension(db, tenant_b, &ext_b, &pw_b).await;
+
+        // Owner sees its own user, both per-user and whole-domain.
+        let a_claims = claims_for(&tenant_a);
+        let (s, xml) = get_xml_as(&a_claims, "directory", &format!("{ext_a}@{dom_a}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(xml.contains(&ext_a) && xml.contains(&pw_a), "{xml}");
+        let (s, xml) = get_xml_as(&a_claims, "directory", &dom_a).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(xml.contains(&ext_a) && xml.contains(&pw_a), "{xml}");
+
+        // Tenant B cannot read A's user (per-user) or full domain.
+        let b_claims = claims_for(&tenant_b);
+        let (s, xml) = get_xml_as(&b_claims, "directory", &format!("{ext_a}@{dom_a}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!xml.contains(&pw_a), "cross-tenant password leak: {xml}");
+        let (s, xml) = get_xml_as(&b_claims, "directory", &dom_a).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!xml.contains(&ext_a), "cross-tenant directory leak: {xml}");
+
+        // The FS Basic/service identity still sees A's directory.
+        let fs_claims = claims_with(&uuid::Uuid::nil(), &["*"]);
+        let (s, xml) = get_xml_as(&fs_claims, "directory", &format!("{ext_a}@{dom_a}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(xml.contains(&ext_a) && xml.contains(&pw_a), "{xml}");
+
+        // Dialplan: B owns a local_extension row; it must never switch to
+        // A's rows by naming A's domain in the hunt context.
+        let dp_a = seed_dialplan(db, tenant_a, &uniq("victim-secret-dp")).await;
+        let dp_b = seed_dialplan(db, tenant_b, "local_extension").await;
+        let (s, xml) = get_xml_as(&b_claims, "dialplan", &dom_a).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(xml.contains("local_extension"), "B own dialplan: {xml}");
+        assert!(
+            !xml.contains("victim-secret-dp"),
+            "cross-tenant dialplan leak: {xml}"
+        );
+        let _ = dialplans::Entity::delete_by_id(dp_a).exec(db).await;
+        let _ = dialplans::Entity::delete_by_id(dp_b).exec(db).await;
+        let _ = extensions::Entity::delete_by_id(ext_a_id).exec(db).await;
+        let _ = extensions::Entity::delete_by_id(ext_b_id).exec(db).await;
+        let _ = domains::Entity::delete_by_id(tenant_a).exec(db).await;
+        let _ = domains::Entity::delete_by_id(tenant_b).exec(db).await;
+        invalidate_cache();
+    }
+
+    /// Number translations render into `translate.conf` and phrases render
+    /// into the `languages` section for the owning tenant, with tenant
+    /// isolation and cache invalidation on CRUD.
+    #[tokio::test]
+    async fn translate_conf_and_languages_section_are_served_scoped() {
+        use pbx_db::entities::{
+            number_translation_details, number_translations, phrase_details, phrases,
+        };
+        invalidate_cache();
+        let db = crate::routing_db::conn().await;
+        let tenant_a = uuid::Uuid::now_v7();
+        let tenant_b = uuid::Uuid::now_v7();
+        ensure_domain(db, tenant_a, &uniq("a3ntA")).await;
+        ensure_domain(db, tenant_b, &uniq("a3ntB")).await;
+        let now = chrono::Utc::now();
+        let nt_id = uuid::Uuid::now_v7().to_string();
+        let nt_name = uniq("nt");
+        number_translations::ActiveModel {
+            number_translation_uuid: Set(nt_id.clone()),
+            domain_id: Set(tenant_a),
+            number_translation_name: Set(nt_name.clone()),
+            number_translation_regex: Set(None),
+            number_translation_replace: Set(None),
+            number_translation_enabled: Set(true),
+            number_translation_description: Set(Some("desc".to_owned())),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("seed nt");
+        number_translation_details::ActiveModel {
+            number_translation_detail_uuid: Set(uuid::Uuid::now_v7().to_string()),
+            domain_id: Set(tenant_a),
+            number_translation_uuid: Set(nt_id.clone()),
+            number_translation_detail_regex: Set("^1(.*)$".to_owned()),
+            number_translation_detail_replace: Set("2$1".to_owned()),
+            number_translation_detail_order: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("seed nt detail");
+
+        let (s, xml) = get_conf(&tenant_a, "translate.conf").await;
+        assert_eq!(s, StatusCode::OK, "owner translate.conf: {xml}");
+        assert!(
+            xml.contains(&nt_name) && xml.contains("regex=\"^1(.*)$\""),
+            "{xml}"
+        );
+        let (s, xml) = get_conf(&tenant_b, "translate.conf").await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "foreign tenant must not see rules: {xml}"
+        );
+        assert!(!xml.contains(&nt_name), "{xml}");
+        let (s, xml) = get_conf(&uuid::Uuid::nil(), "translate.conf").await;
+        assert_eq!(s, StatusCode::OK, "FS service sees global rules: {xml}");
+        assert!(xml.contains(&nt_name), "{xml}");
+
+        let phrase_id = uuid::Uuid::now_v7().to_string();
+        phrases::ActiveModel {
+            phrase_uuid: Set(phrase_id.clone()),
+            domain_id: Set(Some(tenant_a)),
+            phrase_name: Set(uniq("phrase")),
+            phrase_language: Set(Some("en-us".to_owned())),
+            phrase_enabled: Set(true),
+            phrase_description: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("seed phrase");
+        phrase_details::ActiveModel {
+            phrase_detail_uuid: Set(uuid::Uuid::now_v7().to_string()),
+            domain_id: Set(tenant_a),
+            phrase_uuid: Set(phrase_id.clone()),
+            phrase_detail_group: Set(None),
+            phrase_detail_tag: Set(None),
+            phrase_detail_pattern: Set(None),
+            phrase_detail_function: Set(Some("playback".to_owned())),
+            phrase_detail_data: Set(Some("ivr/ivr-welcome.wav".to_owned())),
+            phrase_detail_method: Set(None),
+            phrase_detail_type: Set(None),
+            phrase_detail_order: Set(1),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("seed phrase detail");
+
+        let params: HashMap<String, String> = [
+            ("section", "languages"),
+            ("lang", "en-us"),
+            ("macro_name", phrase_id.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let (s, xml) = get_xml_params_as(&claims_for(&tenant_a), params.clone()).await;
+        assert_eq!(s, StatusCode::OK, "owner languages: {xml}");
+        assert!(
+            xml.contains(&format!("macro name=\"{phrase_id}\""))
+                && xml.contains("function=\"playback\"")
+                && xml.contains("ivr/ivr-welcome.wav"),
+            "{xml}"
+        );
+        let (s, xml) = get_xml_params_as(&claims_for(&tenant_b), params.clone()).await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "foreign tenant language denied: {xml}"
+        );
+        assert!(!xml.contains("ivr-welcome"), "{xml}");
+        let mut wrong_lang = params;
+        wrong_lang.insert("lang".to_owned(), "fr-fr".to_owned());
+        let (s, _) = get_xml_params_as(&claims_for(&tenant_a), wrong_lang).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        let _ = number_translation_details::Entity::delete_many()
+            .filter(number_translation_details::Column::NumberTranslationUuid.eq(nt_id))
+            .exec(db)
+            .await;
+        let _ = number_translations::Entity::delete_many()
+            .filter(number_translations::Column::NumberTranslationName.eq(nt_name))
+            .exec(db)
+            .await;
+        let _ = phrase_details::Entity::delete_many()
+            .filter(phrase_details::Column::PhraseUuid.eq(phrase_id.clone()))
+            .exec(db)
+            .await;
+        let _ = phrases::Entity::delete_by_id(phrase_id).exec(db).await;
+        let _ = pbx_db::entities::domains::Entity::delete_by_id(tenant_a)
+            .exec(db)
+            .await;
+        let _ = pbx_db::entities::domains::Entity::delete_by_id(tenant_b)
             .exec(db)
             .await;
         invalidate_cache();

@@ -8,7 +8,10 @@
 //! gates on its `service_*` permission via `deny_if_missing`.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
+};
 use serde::Deserialize;
 
 // ---- models ----
@@ -37,23 +40,6 @@ struct ServiceCreate {
     service_description: Option<String>,
     #[serde(default)]
     description: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ServicesListQuery {
-    #[serde(default = "d_page")]
-    page: u64,
-    #[serde(default = "d_per_page")]
-    per_page: u64,
-    #[serde(default)]
-    q: Option<String>,
-}
-
-fn d_page() -> u64 {
-    1
-}
-fn d_per_page() -> u64 {
-    20
 }
 
 fn pick(primary: &Option<String>, alias: &Option<String>) -> Option<String> {
@@ -120,38 +106,84 @@ async fn create_service(
 
 async fn list_services(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<ServicesListQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "service_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = crate::PageQuery {
-        show: None,
-        page: pq.page,
-        per_page: pq.per_page,
-    }
-    .normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
+    use services::Column as SvcCol;
     let mut sel = services::Entity::find();
-    if let Some(q) = pq.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pat = format!("%{q}%");
-        sel = sel.filter(
-            sea_orm::Condition::any()
-                .add(services::Column::ServiceName.like(pat.clone()))
-                .add(services::Column::ServiceCategory.like(pat.clone()))
-                .add(services::Column::ServiceFile.like(pat)),
-        );
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                SvcCol::ServiceName,
+                SvcCol::ServiceCategory,
+                SvcCol::ServiceFile,
+                SvcCol::ServiceDescription,
+            ],
+            q,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "service_name" | "name" => Some(ci_equals(SvcCol::ServiceName, value)),
+            "service_category" | "category" => Some(ci_equals(SvcCol::ServiceCategory, value)),
+            "service_file" | "file" => Some(ci_equals(SvcCol::ServiceFile, value)),
+            "service_description" | "description" => {
+                Some(ci_equals(SvcCol::ServiceDescription, value))
+            }
+            "service_enabled" | "enabled" => {
+                parse_bool(value).map(|v| SvcCol::ServiceEnabled.eq(v))
+            }
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("service_name");
+    sel = match sort_key {
+        "service_category" | "category" => sel.order_by(SvcCol::ServiceCategory, order.clone()),
+        "service_file" | "file" => sel.order_by(SvcCol::ServiceFile, order.clone()),
+        "service_enabled" | "enabled" => sel.order_by(SvcCol::ServiceEnabled, order.clone()),
+        "service_description" | "description" => {
+            sel.order_by(SvcCol::ServiceDescription, order.clone())
+        }
+        "created_at" => sel.order_by(SvcCol::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(SvcCol::UpdatedAt, order.clone()),
+        "service_uuid" => sel.order_by(SvcCol::ServiceUuid, order.clone()),
+        _ => sel.order_by(SvcCol::ServiceName, order.clone()),
+    };
+    if sort_key != "service_uuid" {
+        sel = sel.order_by(SvcCol::ServiceUuid, order.clone());
     }
     let paginator = sel.paginate(db, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser).collect();
     (
-        crate::paged_headers("/api/v1/services", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/services",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()

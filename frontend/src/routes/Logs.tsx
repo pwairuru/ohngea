@@ -68,7 +68,7 @@ export function Logs() {
         <Card>
           <CardHeader className="py-3"><CardTitle className="text-base">Registrations / Channels</CardTitle></CardHeader>
           <CardContent>
-            <pre className="font-mono text-xs whitespace-pre-wrap bg-muted p-3 rounded max-h-[200px] overflow-auto">{regsText || channelsText || "0 total — no phone registered yet. Try 1010@192.168.1.108:5060 with 1234."}</pre>
+            <pre className="font-mono text-xs whitespace-pre-wrap bg-muted p-3 rounded max-h-[200px] overflow-auto">{regsText || channelsText || "0 total — no phone registered yet."}</pre>
           </CardContent>
         </Card>
       </div>
@@ -85,7 +85,7 @@ export function Logs() {
             <Button variant={auto ? "default" : "outline"} size="sm" onClick={() => setAuto(!auto)}>{auto ? "Auto ✓" : "Auto"}</Button>
           </div>
           <pre className="font-mono text-xs whitespace-pre-wrap bg-black text-green-300 p-3 rounded max-h-[400px] overflow-auto">
-            {lines.length ? lines.join("\n") : "No logs yet — try registering 1010@192.168.1.108:5060. Logs appear here without host SSH."}
+            {lines.length ? lines.join("\n") : "No logs yet — register a phone or generate FreeSWITCH activity."}
           </pre>
           <p className="text-xs text-muted-foreground mt-2">These are from <code>GET /api/v1/logs</code> (ESL <code>sofia status</code> + <code>show channels</code>) and <code>GET /api/v1/logs/freeswitch</code>. Previously it was mock — now live.</p>
         </CardContent>

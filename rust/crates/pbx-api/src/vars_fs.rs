@@ -8,6 +8,99 @@ use axum::{
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
+fn unprocessable(detail: &str) -> axum::response::Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({"detail": detail})),
+    )
+        .into_response()
+}
+
+/// Control characters (including CR/LF/NUL) are rejected everywhere vars are
+/// persisted: they can break XML comments/preprocessor parsing downstream.
+fn contains_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Only the inert `set` preprocessor command is accepted from API writes.
+/// `exec-set`/`include`/arbitrary commands would let a vars edit execute
+/// commands or read files in FreeSWITCH.
+fn validate_var_command(payload: &serde_json::Value) -> Result<(), &'static str> {
+    let Some(cmd) = payload.get("var_command") else {
+        return Ok(());
+    };
+    if cmd.is_null() {
+        return Ok(());
+    }
+    let Some(cmd) = cmd.as_str() else {
+        return Err("var_command must be a string");
+    };
+    if contains_control_chars(cmd) {
+        return Err("var_command contains invalid control characters");
+    }
+    let trimmed = cmd.trim();
+    if !trimmed.is_empty() && trimmed != "set" {
+        return Err("var_command must be empty or 'set'");
+    }
+    Ok(())
+}
+
+/// Categories become XML comments in `vars.xml`; reject `Exec-Set` (which
+/// FreeSWITCH treats as a command directive) and comment/XML breakout or
+/// control characters.
+fn validate_var_category(category: &str) -> Result<(), &'static str> {
+    if category.to_ascii_lowercase().contains("exec-set") {
+        return Err("var_category Exec-Set is not allowed");
+    }
+    if contains_control_chars(category)
+        || category.contains('<')
+        || category.contains('>')
+        || category.contains("--")
+    {
+        return Err("var_category contains invalid characters");
+    }
+    Ok(())
+}
+
+fn validate_var_name(name: &str) -> Result<(), &'static str> {
+    if contains_control_chars(name) {
+        return Err("var_name contains invalid control characters");
+    }
+    Ok(())
+}
+
+fn validate_var_value(value: &str) -> Result<(), &'static str> {
+    if contains_control_chars(value) {
+        return Err("var_value contains invalid control characters");
+    }
+    Ok(())
+}
+
+/// Validate any var fields present in a create/patch payload. Create still
+/// applies the legacy defaults (`default`/`var`/empty) when omitted.
+fn validate_var_payload(
+    payload: &serde_json::Value,
+    apply_create_defaults: bool,
+) -> Result<(), &'static str> {
+    validate_var_command(payload)?;
+    match payload.get("var_category").and_then(|v| v.as_str()) {
+        Some(category) => validate_var_category(category)?,
+        None if apply_create_defaults => validate_var_category("default")?,
+        None => {}
+    }
+    match payload.get("var_name").and_then(|v| v.as_str()) {
+        Some(name) => validate_var_name(name)?,
+        None if apply_create_defaults => validate_var_name("var")?,
+        None => {}
+    }
+    match payload.get("var_value").and_then(|v| v.as_str()) {
+        Some(value) => validate_var_value(value)?,
+        None if apply_create_defaults => validate_var_value("")?,
+        None => {}
+    }
+    Ok(())
+}
+
 fn var_to_json(r: &pbx_db::entities::vars::Model) -> serde_json::Value {
     serde_json::json!({
         "var_uuid": r.var_uuid.to_string(),
@@ -38,6 +131,10 @@ async fn create_var(
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "var_add") {
         return (s, j).into_response();
+    }
+    if let Err(detail) = validate_var_payload(&payload, true) {
+        tracing::warn!(detail, "var create rejected");
+        return unprocessable(detail);
     }
     let db = crate::routing_db::conn().await;
     let domain_id = crate::routing_db::tenant_domain(db, &claims).await;
@@ -183,6 +280,10 @@ async fn patch_var(
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "var_edit") {
         return (s, j).into_response();
+    }
+    if let Err(detail) = validate_var_payload(&patch, false) {
+        tracing::warn!(detail, "var patch rejected");
+        return unprocessable(detail);
     }
     let db = crate::routing_db::conn().await;
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {

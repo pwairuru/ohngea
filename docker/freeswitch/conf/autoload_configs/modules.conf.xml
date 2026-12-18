@@ -10,5 +10,14 @@
     <load module="mod_dptools"/>
     <load module="mod_commands"/>
     <load module="mod_dialplan_xml"/>
+    <load module="mod_translate"/>
+    <load module="mod_sndfile"/>
+    <load module="mod_say_en"/>
+    <load module="mod_local_stream"/>
+    <load module="mod_voicemail"/>
+    <load module="mod_conference"/>
+    <load module="mod_callcenter"/>
+    <load module="mod_fifo"/>
+    <load module="mod_spandsp"/>
   </modules>
 </configuration>

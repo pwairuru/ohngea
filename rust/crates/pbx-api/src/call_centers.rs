@@ -164,6 +164,16 @@ fn propagate_cc(queue: Option<&str>) {
     }
 }
 
+/// FS-side domain label (`domain_name`, fallback `tenant-{uuid}`).
+async fn fs_domain_label(db: &sea_orm::DatabaseConnection, domain: uuid::Uuid) -> String {
+    pbx_db::entities::domains::Entity::find_by_id(domain)
+        .one(db)
+        .await
+        .unwrap_or(None)
+        .map(|d| d.domain_name)
+        .unwrap_or_else(|| format!("tenant-{domain}"))
+}
+
 /// FS-side queue identity (`queue@domain`, spaces underscored — the same
 /// string `serve_callcenter_conf` renders).
 async fn fs_queue_name(
@@ -171,13 +181,18 @@ async fn fs_queue_name(
     domain: uuid::Uuid,
     queue_name: &str,
 ) -> String {
-    let label = pbx_db::entities::domains::Entity::find_by_id(domain)
-        .one(db)
-        .await
-        .unwrap_or(None)
-        .map(|d| d.domain_name)
-        .unwrap_or_else(|| format!("tenant-{domain}"));
+    let label = fs_domain_label(db, domain).await;
     format!("{}@{label}", queue_name.replace(' ', "_"))
+}
+
+/// Whitelist for identifiers interpolated into ESL API commands: reject
+/// anything that could split arguments/commands (newlines, control chars,
+/// whitespace, quotes) while allowing normal queue/agent/domain tokens.
+fn esl_safe_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | ':'))
 }
 
 async fn fs_queue_name_by_id(
@@ -317,13 +332,10 @@ fn cc_spec(
     context: Option<String>,
     description: Option<String>,
 ) -> crate::ring_groups::AppDialplan {
-    use crate::ring_groups::{fanout_action, AppDialplan, FanoutCondition, CC_APP_UUID};
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+    use crate::ring_groups::{
+        fanout_action, fanout_escape, AppDialplan, FanoutCondition, CC_APP_UUID,
     };
+    let esc = fanout_escape;
     let non_empty = cc_non_empty;
     let (lang, dial, voi) = match (non_empty(language), non_empty(dialect), non_empty(voice)) {
         (None, None, None) => ("en", "us", "callie"),
@@ -509,10 +521,19 @@ async fn create_queue(
         .queue_extension
         .clone()
         .filter(|s| !s.trim().is_empty());
-    let dp_id = ext.as_ref().map(|_| {
-        crate::ring_groups::parse_dialplan_id(payload.dialplan_uuid.as_deref())
-            .unwrap_or_else(crate::ring_groups::new_dialplan_id)
-    });
+    let supplied_dp = match crate::ring_groups::resolve_supplied_dialplan(
+        db,
+        Some(domain),
+        payload.dialplan_uuid.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let dp_id = ext
+        .as_ref()
+        .map(|_| supplied_dp.unwrap_or_else(crate::ring_groups::new_dialplan_id));
     let am = call_centers::ActiveModel {
         call_center_queue_uuid: Set(id.clone()),
         domain_id: Set(domain),
@@ -751,7 +772,17 @@ async fn patch_queue(
             .and_then(|v| v.as_bool())
             .unwrap_or(true));
     }
-    set_str!(dialplan_uuid);
+    if payload.get("dialplan_uuid").is_some() {
+        if let Some(raw) = payload.get("dialplan_uuid").and_then(|v| v.as_str()) {
+            match crate::ring_groups::resolve_supplied_dialplan(db, Some(domain), Some(raw)).await {
+                Ok(Some(id)) => am.dialplan_uuid = Set(Some(id.to_string())),
+                Ok(None) => am.dialplan_uuid = Set(None),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            am.dialplan_uuid = Set(None);
+        }
+    }
     set_str!(greeting);
     set_str!(moh_sound);
     if payload
@@ -851,7 +882,7 @@ async fn patch_queue(
                     if let Some(dp) =
                         crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref())
                     {
-                        crate::ring_groups::delete_app_dialplan(db, domain, dp).await;
+                        crate::ring_groups::delete_app_dialplan(db, Some(domain), dp).await;
                         use sea_orm::{ActiveModelTrait, EntityTrait};
                         if let Ok(Some(row)) =
                             call_centers::Entity::find_by_id(r.call_center_queue_uuid.clone())
@@ -924,7 +955,7 @@ async fn delete_queue(
     match am.delete(db).await {
         Ok(_) => {
             if let Some(dp) = dp_link {
-                crate::ring_groups::delete_app_dialplan(db, domain, dp).await;
+                crate::ring_groups::delete_app_dialplan(db, Some(domain), dp).await;
             } else {
                 crate::fs_xml::invalidate_cache();
             }
@@ -1408,42 +1439,190 @@ async fn join_queue(
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "call_center_add") {
         return (s, j).into_response();
     }
+    let requested_name = payload.agent_name.trim();
+    if !esl_safe_token(requested_name) {
+        tracing::warn!("join rejected: invalid agent_name");
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid agent_name"})),
+        )
+            .into_response();
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    if queue_or_404(db, domain, &qid).await.is_none() {
+    let Some(queue) = queue_or_404(db, domain, &qid).await else {
         tracing::warn!("join queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "queue not found"})),
         )
             .into_response();
-    }
+    };
     let agent = call_center_agents::Entity::find()
         .filter(call_center_agents::Column::QueueId.eq(qid.clone()))
         .filter(call_center_agents::Column::DomainId.eq(domain))
-        .filter(call_center_agents::Column::AgentName.eq(payload.agent_name.clone()))
+        .filter(call_center_agents::Column::AgentName.eq(requested_name.to_owned()))
         .one(db)
         .await
         .unwrap_or(None);
-    if agent.is_none() {
+    let Some(agent) = agent else {
         tracing::warn!("join queue not found");
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "agent not found"})),
         )
             .into_response();
+    };
+    let domain_label = fs_domain_label(db, domain).await;
+    let queue_token = queue.queue_name.replace(' ', "_");
+    let agent_type = agent
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("callback");
+    if !esl_safe_token(&domain_label)
+        || !esl_safe_token(&queue_token)
+        || !esl_safe_token(&agent.agent_name)
+        || !esl_safe_token(agent_type)
+    {
+        tracing::warn!("join rejected: unsafe call center identifier");
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid call center identifier"})),
+        )
+            .into_response();
     }
-    // ---- esl ---- join via mocked transport (mirrors callcenter_config agent add).
-    let _reply = pbx_fs::esl::MockEsClient.api(&format!(
-        "callcenter_config agent add {qid} {}",
-        payload.agent_name
-    ));
-    let _chan = pbx_fs::esl::mock_originate(&payload.agent_name, &qid);
+    let queue_fs = format!("{queue_token}@{domain_label}");
+    let agent_fs = format!("{}@{domain_label}", agent.agent_name);
+    let cmd = format!("callcenter_config agent add {queue_fs} {agent_fs} {agent_type}");
+    // Live switch first; mock transport only when FreeSWITCH is unreachable.
+    let esl = pbx_fs::esl::RealEs::from_env();
+    if esl.try_api(&cmd).is_none() {
+        let _reply = pbx_fs::esl::MockEsClient.api(&cmd);
+        let _chan = pbx_fs::esl::mock_originate(&agent.agent_name, &qid);
+    }
+    let agent_name = agent.agent_name.clone();
+    let mut aam: call_center_agents::ActiveModel = agent.into();
+    aam.agent_status = Set("available".to_owned());
+    if let Err(e) = aam.update(db).await {
+        tracing::warn!(error = %e, "join: agent status update failed");
+    }
     (
         StatusCode::OK,
-        Json(
-            serde_json::json!({"status": "joined", "queue_id": qid, "agent_name": payload.agent_name}),
-        ),
+        Json(serde_json::json!({
+            "status": "joined",
+            "queue_id": qid,
+            "agent_name": agent_name,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaveReq {
+    #[serde(default)]
+    agent_name: Option<String>,
+}
+
+#[tracing::instrument(skip(payload), fields(qid = %qid))]
+async fn leave_queue(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(qid): axum::extract::Path<String>,
+    Json(payload): Json<LeaveReq>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "call_center_add") {
+        return (s, j).into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::domain(&claims);
+    let Some(queue) = queue_or_404(db, domain, &qid).await else {
+        tracing::warn!("leave queue not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "queue not found"})),
+        )
+            .into_response();
+    };
+    let requested = payload
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent = match requested {
+        Some(name) => {
+            if !esl_safe_token(name) {
+                tracing::warn!("leave rejected: invalid agent_name");
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({"detail": "invalid agent_name"})),
+                )
+                    .into_response();
+            }
+            call_center_agents::Entity::find()
+                .filter(call_center_agents::Column::QueueId.eq(qid.clone()))
+                .filter(call_center_agents::Column::DomainId.eq(domain))
+                .filter(call_center_agents::Column::AgentName.eq(name.to_owned()))
+                .one(db)
+                .await
+                .unwrap_or(None)
+        }
+        None => {
+            // Legacy body `{}`: unambiguous when the queue has one agent.
+            let mut all = call_center_agents::Entity::find()
+                .filter(call_center_agents::Column::QueueId.eq(qid.clone()))
+                .filter(call_center_agents::Column::DomainId.eq(domain))
+                .all(db)
+                .await
+                .unwrap_or_default();
+            if all.len() == 1 {
+                Some(all.remove(0))
+            } else {
+                None
+            }
+        }
+    };
+    let Some(agent) = agent else {
+        tracing::warn!("leave queue agent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "agent not found"})),
+        )
+            .into_response();
+    };
+    let domain_label = fs_domain_label(db, domain).await;
+    let queue_token = queue.queue_name.replace(' ', "_");
+    if !esl_safe_token(&domain_label)
+        || !esl_safe_token(&queue_token)
+        || !esl_safe_token(&agent.agent_name)
+    {
+        tracing::warn!("leave rejected: unsafe call center identifier");
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid call center identifier"})),
+        )
+            .into_response();
+    }
+    let queue_fs = format!("{queue_token}@{domain_label}");
+    let agent_fs = format!("{}@{domain_label}", agent.agent_name);
+    let cmd = format!("callcenter_config agent del {queue_fs} {agent_fs}");
+    let esl = pbx_fs::esl::RealEs::from_env();
+    if esl.try_api(&cmd).is_none() {
+        let _reply = pbx_fs::esl::MockEsClient.api(&cmd);
+    }
+    let agent_name = agent.agent_name.clone();
+    let mut aam: call_center_agents::ActiveModel = agent.into();
+    aam.agent_status = Set("logged_out".to_owned());
+    if let Err(e) = aam.update(db).await {
+        tracing::warn!(error = %e, "leave: agent status update failed");
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "left",
+            "queue_id": qid,
+            "agent_name": agent_name,
+        })),
     )
         .into_response()
 }
@@ -1539,6 +1718,7 @@ pub fn call_centers_router() -> Router {
             axum::routing::patch(patch_tier).delete(delete_tier),
         )
         .route("/api/v1/call_centers/{id}/join", post(join_queue))
+        .route("/api/v1/call_centers/{id}/leave", post(leave_queue))
         .route(
             "/api/v1/call_center_active",
             axum::routing::get(call_center_active),

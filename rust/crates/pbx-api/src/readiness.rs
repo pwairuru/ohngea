@@ -26,7 +26,16 @@ async fn db_ok() -> bool {
 
 async fn readyz() -> impl IntoResponse {
     let db_healthy = db_ok().await;
-    let fs = crate::fs_status_probe();
+    // Run the blocking ESL probe off the Tokio worker and bound it so a hung
+    // switch cannot stall readiness beyond 3s; timeout reports not-ready.
+    let fs = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::task::spawn_blocking(crate::fs_status_probe),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_else(|| serde_json::json!({"connected": false, "error": "ESL probe timeout"}));
     let fs_healthy = fs
         .get("connected")
         .and_then(|v| v.as_bool())

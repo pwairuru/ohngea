@@ -184,12 +184,14 @@ export function Devices() {
     }
   };
 
-  const preview = async (mac: string, vendor: string) => {
+  const preview = async (mac: string) => {
     try {
-      const txt = await fetch(`/provision/${encodeURIComponent(mac)}.cfg`).then((r) => r.text());
-      setProvision(txt);
-    } catch {
-      setProvision(`# Provision for ${vendor} mac ${mac}\n(preview fallback)`);
+      const res = await fetch(`/provision/${encodeURIComponent(mac)}.cfg`, { credentials: "include" });
+      if (!res.ok) throw new Error(`provision failed (${res.status})`);
+      setProvision(await res.text());
+    } catch (err) {
+      setProvision("");
+      toastError(err);
     }
   };
 
@@ -213,7 +215,7 @@ export function Devices() {
         emptyAction={<Button onClick={startCreate}><Smartphone className="h-4 w-4" /> Add Device</Button>}
         rowActions={(d) => (
           <div className="flex justify-end gap-1">
-            <Button variant="ghost" size="sm" onClick={() => preview(d.mac, d.vendor)}>Preview</Button>
+            <Button variant="ghost" size="sm" onClick={() => preview(d.mac)}>Preview</Button>
             <Button variant="ghost" size="sm" onClick={() => startEdit(d)}>Edit</Button>
             <Button variant="ghost" size="sm" onClick={() => toggleEnabled(d)}>{d.enabled ? "Disable" : "Enable"}</Button>
             <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => deleteDevice(d)}>Delete</Button>

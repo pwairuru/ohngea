@@ -19,22 +19,26 @@ pub struct Claims {
     /// legacy access tokens (stateless re-mint path) and MFA challenges.
     #[serde(default)]
     pub jti: Option<String>,
-    /// Token-type isolation: access tokens carry `aud = "access"`;
-    /// password-reset tokens carry `aud = "password-reset"`. Both decoders
-    /// enforce their expected value so a reset link can never double as a
-    /// session (and vice versa), even though both are HMAC'd with the same
-    /// `JWT_SECRET`. A missing `aud` falls back to `"access"` via the serde
-    /// default (jsonwebtoken 11 only checks `aud` when present), so pre-`aud`
-    /// session tokens still decode — the upgrade's forced re-login comes
-    /// from the required `JWT_SECRET` rotation, not this check. Reset links
-    /// are stricter: `ResetClaims.aud` has no default, so pre-`aud` reset
-    /// tokens fail closed at deserialization.
+    /// Token-type isolation: access tokens carry `aud = "access"`; refresh
+    /// tokens carry `aud = "refresh"`; password-reset tokens carry
+    /// `aud = "password-reset"`. The decoders enforce their expected value so
+    /// a reset link or refresh token can never double as a session (and vice
+    /// versa), even though all are HMAC'd with the same `JWT_SECRET`. A
+    /// missing `aud` falls back to `"access"` via the serde default
+    /// (jsonwebtoken 11 only checks `aud` when present), so pre-`aud` session
+    /// tokens still decode — the upgrade's forced re-login comes from the
+    /// required `JWT_SECRET` rotation, not this check. Reset links are
+    /// stricter: `ResetClaims.aud` has no default, so pre-`aud` reset tokens
+    /// fail closed at deserialization.
     #[serde(default = "default_access_aud")]
     pub aud: String,
 }
 
 /// Expected `aud` for session / MFA-challenge tokens.
 pub const ACCESS_AUD: &str = "access";
+
+/// Expected `aud` for refresh tokens (rotation families).
+pub const REFRESH_AUD: &str = "refresh";
 
 /// Expected `aud` for password-reset tokens (see `pbx_core::mfa`).
 pub const RESET_AUD: &str = "password-reset";
@@ -102,8 +106,8 @@ pub fn encode_claims_with_exp(
     encode_claims_full(sub, domain_id, username, permissions, ttl_secs, None)
 }
 
-/// Access/refresh pair mint with a `jti` binding the token to a server-side
-/// rotation row (`refresh_tokens`). `None` preserves legacy stateless tokens.
+/// Access-token mint with an optional `jti` (kept for API compatibility;
+/// access tokens normally carry no `jti`). Always stamped `aud = "access"`.
 pub fn encode_claims_full(
     sub: &str,
     domain_id: &str,
@@ -111,6 +115,47 @@ pub fn encode_claims_full(
     permissions: &[String],
     ttl_secs: u64,
     jti: Option<&str>,
+) -> String {
+    encode_claims_with_aud(
+        sub,
+        domain_id,
+        username,
+        permissions,
+        ttl_secs,
+        jti,
+        ACCESS_AUD,
+    )
+}
+
+/// Mint a refresh token bound to a server-side rotation row (`jti`). Stamped
+/// `aud = "refresh"` so [`decode_test_token`] rejects it as a session token.
+pub fn encode_refresh_claims(
+    sub: &str,
+    domain_id: &str,
+    username: &str,
+    permissions: &[String],
+    ttl_secs: u64,
+    jti: &str,
+) -> String {
+    encode_claims_with_aud(
+        sub,
+        domain_id,
+        username,
+        permissions,
+        ttl_secs,
+        Some(jti),
+        REFRESH_AUD,
+    )
+}
+
+fn encode_claims_with_aud(
+    sub: &str,
+    domain_id: &str,
+    username: &str,
+    permissions: &[String],
+    ttl_secs: u64,
+    jti: Option<&str>,
+    aud: &str,
 ) -> String {
     let now = now_secs();
     let claims = Claims {
@@ -121,7 +166,7 @@ pub fn encode_claims_full(
         exp: now + ttl_secs as usize,
         iat: now,
         jti: jti.map(str::to_owned),
-        aud: ACCESS_AUD.to_owned(),
+        aud: aud.to_owned(),
     };
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
@@ -159,15 +204,35 @@ pub fn decode_test_token(token: &str) -> Result<Claims, jsonwebtoken::errors::Er
     // we now stamp `aud = "access"` on every session token, the expected
     // audience must be configured or every authed endpoint 401s.
     let mut validation = jsonwebtoken::Validation::default();
-    validation.set_audience(&["access"]);
+    validation.set_audience(&[ACCESS_AUD]);
     let data = jsonwebtoken::decode::<Claims>(
         token,
         &jsonwebtoken::DecodingKey::from_secret(&jwt_secret()),
         &validation,
     )?;
-    // Token-type isolation: a password-reset link (aud=password-reset, or a
-    // crafted token with reset purpose) must never decode as a session.
-    if data.claims.aud != ACCESS_AUD {
+    // Token-type isolation: a password-reset link (aud=password-reset) or a
+    // refresh token (aud=refresh) must never decode as a session. Legacy
+    // refresh tokens minted before the audience split carried aud=access but
+    // always had a `jti`; access tokens never do, so reject jti-bearing
+    // tokens here as well to close the upgrade-window gap.
+    if data.claims.aud != ACCESS_AUD || data.claims.jti.is_some() {
+        return Err(jsonwebtoken::errors::ErrorKind::InvalidAudience.into());
+    }
+    Ok(data.claims)
+}
+
+/// Decode a refresh token (`aud = "refresh"`). Only `/auth/refresh` and
+/// logout should call this; normal route guards use [`decode_test_token`],
+/// which rejects refresh tokens.
+pub fn decode_refresh_token(token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
+    let mut validation = jsonwebtoken::Validation::default();
+    validation.set_audience(&[REFRESH_AUD]);
+    let data = jsonwebtoken::decode::<Claims>(
+        token,
+        &jsonwebtoken::DecodingKey::from_secret(&jwt_secret()),
+        &validation,
+    )?;
+    if data.claims.aud != REFRESH_AUD {
         return Err(jsonwebtoken::errors::ErrorKind::InvalidAudience.into());
     }
     Ok(data.claims)
@@ -207,4 +272,29 @@ pub fn verify_password(plain: &str, hashed: &str) -> bool {
         return false;
     }
     bcrypt::verify(plain, hashed).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_and_refresh_audiences_are_isolated() {
+        let perms = vec!["extension_view".to_string()];
+        let access = encode_claims("u1", "default", "u1", &perms);
+        let refresh = encode_refresh_claims("u1", "default", "u1", &perms, 60, "jti-1");
+
+        let a = decode_test_token(&access).expect("access decodes");
+        assert_eq!(a.aud, ACCESS_AUD);
+        assert!(a.jti.is_none());
+
+        // a refresh token can never authenticate normal routes
+        assert!(decode_test_token(&refresh).is_err());
+        // and an access token is not a refresh token
+        assert!(decode_refresh_token(&access).is_err());
+
+        let r = decode_refresh_token(&refresh).expect("refresh decodes");
+        assert_eq!(r.aud, REFRESH_AUD);
+        assert_eq!(r.jti.as_deref(), Some("jti-1"));
+    }
 }

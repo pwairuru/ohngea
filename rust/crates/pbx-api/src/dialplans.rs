@@ -7,7 +7,10 @@
 use axum::{
     http::StatusCode, response::IntoResponse, routing::post, Extension as AxExtension, Json, Router,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -414,7 +417,8 @@ async fn create_dialplan(
 
 async fn list_dialplans(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-    axum::extract::Query(show_q): axum::extract::Query<crate::ShowQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing_any(
         &claims,
@@ -422,44 +426,136 @@ async fn list_dialplans(
     ) {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
-        Err(_) => return Json(serde_json::json!({"data": [], "total": 0})).into_response(),
+        Err(_) => {
+            return (
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/dialplans",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
+                Json(crate::paged_body(
+                    Vec::<serde_json::Value>::new(),
+                    0,
+                    page,
+                    per_page,
+                )),
+            )
+                .into_response();
+        }
     };
-    let show_all = crate::tenant::wants_all(&claims, show_q.show.as_deref(), "dialplan_all");
+    let show_all = lq.wants_all(&claims, "dialplan_all");
     if show_all {
         crate::routing_db::set_tenant_all(&txn).await;
     }
     let domain_id = crate::routing_db::domain(&claims);
+    use pbx_db::entities::dialplans::Column as DpCol;
     let mut sel = pbx_db::entities::dialplans::Entity::find();
     if !show_all {
         sel = sel.filter(
             if crate::tenant::sees_domain_nulls(&claims, "dialplan_global") {
                 Condition::any()
-                    .add(pbx_db::entities::dialplans::Column::DomainId.eq(domain_id))
-                    .add(pbx_db::entities::dialplans::Column::DomainId.is_null())
+                    .add(DpCol::DomainId.eq(domain_id))
+                    .add(DpCol::DomainId.is_null())
             } else {
-                Condition::any().add(pbx_db::entities::dialplans::Column::DomainId.eq(domain_id))
+                Condition::any().add(DpCol::DomainId.eq(domain_id))
             },
         );
     }
-    let rows = sel.all(&txn).await.unwrap_or_default();
-    // Batch details (Python parity: one query, grouped per dialplan).
-    let mut dsel = pbx_db::entities::dialplan_details::Entity::find();
-    if !show_all {
-        dsel = dsel.filter(
-            if crate::tenant::sees_domain_nulls(&claims, "dialplan_global") {
-                Condition::any()
-                    .add(pbx_db::entities::dialplan_details::Column::DomainId.eq(domain_id))
-                    .add(pbx_db::entities::dialplan_details::Column::DomainId.is_null())
-            } else {
-                Condition::any()
-                    .add(pbx_db::entities::dialplan_details::Column::DomainId.eq(domain_id))
-            },
-        );
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                DpCol::Name,
+                DpCol::DialplanNumber,
+                DpCol::Context,
+                DpCol::Description,
+                DpCol::Hostname,
+                DpCol::AppUuid,
+            ],
+            needle,
+        ));
     }
-    let all_det = dsel.all(&txn).await.unwrap_or_default();
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "name" => Some(ci_equals(DpCol::Name, value)),
+            "context" => Some(ci_equals(DpCol::Context, value)),
+            "description" => Some(ci_equals(DpCol::Description, value)),
+            "number" | "dialplan_number" => Some(ci_equals(DpCol::DialplanNumber, value)),
+            "hostname" | "domain" => Some(ci_equals(DpCol::Hostname, value)),
+            "app_uuid" => Some(ci_equals(DpCol::AppUuid, value)),
+            "enabled" => parse_bool(value).map(|v| DpCol::Enabled.eq(v)),
+            "dialplan_continue" => parse_bool(value).map(|v| DpCol::DialplanContinue.eq(v)),
+            "dialplan_order" | "order" => value
+                .parse::<i32>()
+                .ok()
+                .map(|v| DpCol::DialplanOrder.eq(v)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| DpCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("name");
+    sel = match sort_key {
+        "context" => sel.order_by(DpCol::Context, order.clone()),
+        "description" => sel.order_by(DpCol::Description, order.clone()),
+        "enabled" => sel.order_by(DpCol::Enabled, order.clone()),
+        "order" | "dialplan_order" => sel.order_by(DpCol::DialplanOrder, order.clone()),
+        "number" | "dialplan_number" => sel.order_by(DpCol::DialplanNumber, order.clone()),
+        "hostname" => sel.order_by(DpCol::Hostname, order.clone()),
+        "created_at" => sel.order_by(DpCol::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(DpCol::UpdatedAt, order.clone()),
+        "dialplan_uuid" => sel.order_by(DpCol::DialplanUuid, order.clone()),
+        _ => sel.order_by(DpCol::Name, order.clone()),
+    };
+    if sort_key != "dialplan_uuid" {
+        sel = sel.order_by(DpCol::DialplanUuid, order.clone());
+    }
+    let paginator = sel.paginate(&txn, per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.dialplan_uuid).collect();
+    let all_det = if ids.is_empty() {
+        Vec::new()
+    } else {
+        // Batch details for the page only (Python parity: one query, grouped).
+        let mut dsel = pbx_db::entities::dialplan_details::Entity::find()
+            .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.is_in(ids));
+        if !show_all {
+            dsel = dsel.filter(
+                if crate::tenant::sees_domain_nulls(&claims, "dialplan_global") {
+                    Condition::any()
+                        .add(pbx_db::entities::dialplan_details::Column::DomainId.eq(domain_id))
+                        .add(pbx_db::entities::dialplan_details::Column::DomainId.is_null())
+                } else {
+                    Condition::any()
+                        .add(pbx_db::entities::dialplan_details::Column::DomainId.eq(domain_id))
+                },
+            );
+        }
+        dsel.all(&txn).await.unwrap_or_default()
+    };
     use std::collections::HashMap;
     let mut by_parent: HashMap<uuid::Uuid, Vec<serde_json::Value>> = HashMap::new();
     for d in &all_det {
@@ -476,8 +572,17 @@ async fn list_dialplans(
             row_to_dialplan(&r, &claims.domain_id, det)
         })
         .collect();
-    let total = items.len();
-    Json(serde_json::json!({"data": items, "total": total})).into_response()
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/dialplans",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
+        Json(crate::paged_body(items, total, page, per_page)),
+    )
+        .into_response()
 }
 
 async fn get_dialplan(

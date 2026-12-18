@@ -128,31 +128,61 @@ where
     if am.insert(db).await.is_err() {
         return None;
     }
-    Some(pbx_core::auth::encode_claims_full(
+    Some(pbx_core::auth::encode_refresh_claims(
         &user_uuid.to_string(),
         &domain.to_string(),
         username,
         permissions,
         REFRESH_TTL_SECS,
-        Some(&jti.to_string()),
+        &jti.to_string(),
     ))
 }
 
-/// Revoke a whole rotation family (reuse detection).
-async fn revoke_family<C>(db: &C, family_id: uuid::Uuid)
+/// Revoke a whole rotation family (reuse detection). Returns the DB error so
+/// callers can log best-effort failures without changing response codes.
+async fn revoke_family<C>(db: &C, family_id: uuid::Uuid) -> Result<(), sea_orm::DbErr>
 where
     C: sea_orm::ConnectionTrait,
 {
     use pbx_db::entities::refresh_tokens;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let _ = refresh_tokens::Entity::update_many()
+    refresh_tokens::Entity::update_many()
         .col_expr(
             refresh_tokens::Column::Revoked,
             sea_orm::sea_query::Expr::value(true),
         )
         .filter(refresh_tokens::Column::FamilyId.eq(family_id))
         .exec(db)
-        .await;
+        .await?;
+    Ok(())
+}
+
+/// Revoke every refresh-token family belonging to `user_uuid` in `domain`.
+/// Used by logout and password reset so all sessions die server-side.
+async fn revoke_all_for_user<C>(
+    db: &C,
+    user_uuid: uuid::Uuid,
+    domain: uuid::Uuid,
+) -> Result<u64, sea_orm::DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    use pbx_db::entities::refresh_tokens;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let res = refresh_tokens::Entity::update_many()
+        .col_expr(
+            refresh_tokens::Column::Revoked,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            refresh_tokens::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(crate::routing_db::now()),
+        )
+        .filter(refresh_tokens::Column::UserUuid.eq(user_uuid))
+        .filter(refresh_tokens::Column::DomainId.eq(domain))
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected)
 }
 
 /// Rotation path: validate the presented refresh `jti`, mint the successor
@@ -190,8 +220,12 @@ async fn rotate_refresh(
     };
     if !valid {
         if let Some(r) = row {
-            revoke_family(&txn, r.family_id).await;
-            let _ = txn.commit().await;
+            if let Err(e) = revoke_family(&txn, r.family_id).await {
+                tracing::warn!(error = %e, family_id = %r.family_id, "refresh reuse: family revoke failed");
+            }
+            if let Err(e) = txn.commit().await {
+                tracing::warn!(error = %e, "refresh reuse: commit failed");
+            }
         }
         tracing::warn!(username = %claims.username, client = %client, "refresh rejected: token reuse or expiry");
         return Err(StatusCode::UNAUTHORIZED);
@@ -214,19 +248,22 @@ async fn rotate_refresh(
     let access =
         pbx_core::auth::encode_claims(&uid.to_string(), &domain.to_string(), &username, &perms);
     let jti2 = uuid::Uuid::now_v7();
-    let refresh = pbx_core::auth::encode_claims_full(
+    let refresh = pbx_core::auth::encode_refresh_claims(
         &uid.to_string(),
         &domain.to_string(),
         &username,
         &perms,
         REFRESH_TTL_SECS,
-        Some(&jti2.to_string()),
+        &jti2.to_string(),
     );
     let mut am: refresh_tokens::ActiveModel = r.into();
     am.revoked = Set(true);
     am.replaced_by = Set(Some(jti2));
     am.updated_at = Set(now);
-    let _ = am.update(&txn).await;
+    if let Err(e) = am.update(&txn).await {
+        tracing::warn!(error = %e, "refresh rotation: revoke old token failed");
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let am2 = refresh_tokens::ActiveModel {
         token_uuid: Set(jti2),
         domain_id: Set(domain),
@@ -238,10 +275,14 @@ async fn rotate_refresh(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    if am2.insert(&txn).await.is_err() {
+    if let Err(e) = am2.insert(&txn).await {
+        tracing::warn!(error = %e, "refresh rotation: successor insert failed");
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let _ = txn.commit().await;
+    if let Err(e) = txn.commit().await {
+        tracing::warn!(error = %e, "refresh rotation: commit failed");
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     Ok(token_pair_response(access, Some(refresh)))
 }
 
@@ -600,8 +641,20 @@ fn clear_pending_enrol(user_id: &str) {
     }
 }
 
+fn cookie_secure_suffix() -> &'static str {
+    match std::env::var("COOKIE_SECURE") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") => {
+            "; Secure"
+        }
+        _ => "",
+    }
+}
+
 fn set_auth_cookie(headers: &mut HeaderMap, token: &str) {
-    let cookie = format!("access_token={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=3600");
+    let cookie = format!(
+        "access_token={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=3600{}",
+        cookie_secure_suffix()
+    );
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, v);
     }
@@ -694,26 +747,21 @@ where
         return Vec::new();
     }
     let gids: Vec<uuid::Uuid> = mems.iter().map(|m| m.group_uuid).collect();
-    let groups = pbx_db::entities::groups::Entity::find()
-        .filter(pbx_db::entities::groups::Column::GroupUuid.is_in(gids.clone()))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    let mut out: Vec<String> = groups.into_iter().map(|g| g.name).collect();
     let gps = pbx_db::entities::group_permissions::Entity::find()
         .filter(pbx_db::entities::group_permissions::Column::GroupUuid.is_in(gids))
         .all(db)
         .await
         .unwrap_or_default();
-    if !gps.is_empty() {
-        let pids: Vec<uuid::Uuid> = gps.iter().map(|gp| gp.permission_uuid).collect();
-        let perms = pbx_db::entities::permissions::Entity::find()
-            .filter(pbx_db::entities::permissions::Column::PermissionUuid.is_in(pids))
-            .all(db)
-            .await
-            .unwrap_or_default();
-        out.extend(perms.into_iter().map(|p| p.name));
+    if gps.is_empty() {
+        return Vec::new();
     }
+    let pids: Vec<uuid::Uuid> = gps.iter().map(|gp| gp.permission_uuid).collect();
+    let perms = pbx_db::entities::permissions::Entity::find()
+        .filter(pbx_db::entities::permissions::Column::PermissionUuid.is_in(pids))
+        .all(db)
+        .await
+        .unwrap_or_default();
+    let mut out: Vec<String> = perms.into_iter().map(|p| p.name).collect();
     out.sort();
     out.dedup();
     out
@@ -978,17 +1026,24 @@ async fn me_handler(headers: HeaderMap) -> Result<Json<UserRead>, StatusCode> {
 async fn refresh_handler(headers: HeaderMap) -> Result<impl IntoResponse, StatusCode> {
     let client = throttle_client(&headers);
     let token = bearer_or_cookie_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims = pbx_core::auth::decode_test_token(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if pbx_core::auth::is_mfa_pending(&claims) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    // Rotation path: jti-bearing refresh tokens rotate the family; reuse of
-    // a non-latest token revokes the family (reuse detection).
-    if let Some(jti) = claims.jti.clone() {
+    // Refresh tokens are audience-isolated (`aud=refresh`) and must carry a
+    // rotation `jti`; a refresh-audience token without a `jti` is rejected
+    // outright (never downgraded to the legacy access path).
+    if let Ok(claims) = pbx_core::auth::decode_refresh_token(&token) {
+        if pbx_core::auth::is_mfa_pending(&claims) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let jti = claims.jti.clone().ok_or(StatusCode::UNAUTHORIZED)?;
         let uid = jti
             .parse::<uuid::Uuid>()
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         return rotate_refresh(&claims, uid, &client).await;
+    }
+    // Legacy path: jti-less access tokens keep the stateless re-mint.
+    // `decode_test_token` rejects refresh-audience and jti-bearing tokens.
+    let claims = pbx_core::auth::decode_test_token(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if pbx_core::auth::is_mfa_pending(&claims) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     // Fresh permissions from the DB (never trust stale claim perms), same
     // fail-closed rule as `me_handler`.
@@ -1017,33 +1072,76 @@ async fn refresh_handler(headers: HeaderMap) -> Result<impl IntoResponse, Status
 
 #[tracing::instrument(skip(headers))]
 async fn logout_handler(headers: HeaderMap) -> impl IntoResponse {
-    // Best-effort: revoke the presenting refresh family (reuse detection
-    // makes a stolen token single-use even if logout is skipped).
+    // Best-effort: logout revokes ALL refresh families for the presented
+    // user (not only a jti-bound family), plus the presented refresh family
+    // when `jti` is present. Accept both access and refresh tokens.
     if let Some(token) = bearer_or_cookie_token(&headers) {
-        if let Ok(claims) = pbx_core::auth::decode_test_token(&token) {
-            if let Some(jti) = claims.jti.clone() {
-                if let Ok(uid) = jti.parse::<uuid::Uuid>() {
-                    use sea_orm::EntityTrait;
-                    let db = crate::routing_db::conn().await;
-                    if let Ok(txn) = crate::routing_db::tenant_txn(db, &claims).await {
-                        if let Some(r) = pbx_db::entities::refresh_tokens::Entity::find_by_id(uid)
-                            .one(&txn)
-                            .await
-                            .unwrap_or(None)
-                        {
-                            revoke_family(&txn, r.family_id).await;
+        let claims = pbx_core::auth::decode_test_token(&token)
+            .or_else(|_| pbx_core::auth::decode_refresh_token(&token))
+            .ok();
+        if let Some(claims) = claims {
+            if !pbx_core::auth::is_mfa_pending(&claims) {
+                let db = crate::routing_db::conn().await;
+                match crate::routing_db::tenant_txn(db, &claims).await {
+                    Ok(txn) => {
+                        let domain = crate::routing_db::domain(&claims);
+                        if let Ok(uid) = claims.sub.parse::<uuid::Uuid>() {
+                            if let Err(e) = revoke_all_for_user(&txn, uid, domain).await {
+                                tracing::warn!(
+                                    error = %e,
+                                    user_id = %uid,
+                                    "logout: revoke all refresh tokens failed"
+                                );
+                            }
                         }
-                        let _ = txn.commit().await;
+                        if let Some(jti) = claims.jti.as_deref() {
+                            if let Ok(jti) = jti.parse::<uuid::Uuid>() {
+                                use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+                                match pbx_db::entities::refresh_tokens::Entity::find_by_id(jti)
+                                    .filter(
+                                        pbx_db::entities::refresh_tokens::Column::DomainId
+                                            .eq(domain),
+                                    )
+                                    .one(&txn)
+                                    .await
+                                {
+                                    Ok(Some(r)) => {
+                                        if let Err(e) = revoke_family(&txn, r.family_id).await {
+                                            tracing::warn!(
+                                                error = %e,
+                                                family_id = %r.family_id,
+                                                "logout: revoke presenting family failed"
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => tracing::warn!(
+                                        error = %e,
+                                        "logout: refresh token lookup failed"
+                                    ),
+                                }
+                            }
+                        }
+                        if let Err(e) = txn.commit().await {
+                            tracing::warn!(error = %e, "logout: refresh revocation commit failed");
+                        }
                     }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "logout: tenant transaction failed; refresh revocation skipped"
+                    ),
                 }
             }
         }
     }
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("access_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"),
+    let clear_cookie = format!(
+        "access_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{}",
+        cookie_secure_suffix()
     );
+    if let Ok(v) = HeaderValue::from_str(&clear_cookie) {
+        headers.insert(header::SET_COOKIE, v);
+    }
     (headers, Json(serde_json::json!({"status": "logged out"})))
 }
 
@@ -1511,6 +1609,30 @@ async fn reset_confirm_handler(
             Json(serde_json::json!({"detail": "reset failed"})),
         )
             .into_response();
+    }
+    // Revoke every refresh family for this user after a password change.
+    // Best-effort (password change already committed); response stays 200.
+    match scoped_txn(domain_id).await {
+        Ok(txn) => {
+            if let Err(e) = revoke_all_for_user(&txn, user_id, domain_id).await {
+                tracing::warn!(
+                    error = %e,
+                    user_id = %user_id,
+                    "password reset: revoke all refresh tokens failed"
+                );
+            }
+            if let Err(e) = txn.commit().await {
+                tracing::warn!(
+                    error = %e,
+                    user_id = %user_id,
+                    "password reset: refresh revocation commit failed"
+                );
+            }
+        }
+        Err(()) => tracing::warn!(
+            user_id = %user_id,
+            "password reset: tenant transaction failed; refresh revocation skipped"
+        ),
     }
     (
         StatusCode::OK,

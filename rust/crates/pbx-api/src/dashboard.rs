@@ -186,12 +186,20 @@ async fn create_widget(
     }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &c).await;
-    // parent must exist (tenant-scoped when domain set)
+    // Parent must belong to this tenant (or be a global dashboard the
+    // caller may see with dashboard_domain); never inject widgets into a
+    // foreign tenant's dashboard.
     let parent = dashboards::Entity::find_by_id(id)
         .one(db)
         .await
         .unwrap_or(None);
-    if parent.is_none() {
+    let allowed = matches!(
+        &parent,
+        Some(d) if d.domain_id == Some(domain)
+            || (d.domain_id.is_none()
+                && crate::tenant::sees_domain_nulls(&c, "dashboard_domain"))
+    );
+    if !allowed {
         tracing::warn!("widget not found");
         return (
             StatusCode::NOT_FOUND,
@@ -257,11 +265,35 @@ async fn list_widgets(
         return (s, j).into_response();
     }
     let db = crate::routing_db::conn().await;
-    let rows = dashboard_widgets::Entity::find()
-        .filter(dashboard_widgets::Column::DashboardUuid.eq(Some(id)))
-        .all(db)
+    let domain = crate::routing_db::tenant_domain(db, &c).await;
+    let parent = dashboards::Entity::find_by_id(id)
+        .one(db)
         .await
-        .unwrap_or_default();
+        .unwrap_or(None);
+    let parent_allowed = matches!(
+        &parent,
+        Some(d) if d.domain_id == Some(domain)
+            || (d.domain_id.is_none()
+                && crate::tenant::sees_domain_nulls(&c, "dashboard_domain"))
+    );
+    if !parent_allowed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
+    let mut sel = dashboard_widgets::Entity::find()
+        .filter(dashboard_widgets::Column::DashboardUuid.eq(Some(id)))
+        .filter(
+            sea_orm::Condition::any()
+                .add(dashboard_widgets::Column::DomainId.eq(domain))
+                .add(dashboard_widgets::Column::DomainId.is_null()),
+        );
+    if !crate::tenant::sees_domain_nulls(&c, "dashboard_domain") {
+        sel = sel.filter(dashboard_widgets::Column::DomainId.eq(domain));
+    }
+    let rows = sel.all(db).await.unwrap_or_default();
     let data: Vec<Value> = rows.iter().map(ser_widget).collect();
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
@@ -351,6 +383,24 @@ async fn assign_widget_group(
         )
             .into_response();
     };
+    // Group must belong to the caller's tenant (or be global for callers
+    // explicitly allowed to see global groups).
+    let domain = crate::routing_db::tenant_domain(db, &c).await;
+    let group_ok = pbx_db::entities::groups::Entity::find_by_id(g)
+        .one(db)
+        .await
+        .unwrap_or(None)
+        .is_some_and(|grp| {
+            grp.domain_id == Some(domain)
+                || (grp.domain_id.is_none() && crate::tenant::sees_domain_nulls(&c, "group_domain"))
+        });
+    if !group_ok {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "group not found"})),
+        )
+            .into_response();
+    }
     let am = dashboard_widget_groups::ActiveModel {
         dashboard_widget_group_uuid: Set(uuid::Uuid::now_v7()),
         dashboard_uuid: Set(Some(id)),

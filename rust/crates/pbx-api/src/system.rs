@@ -116,9 +116,26 @@ fn db_unavailable(detail: String) -> axum::response::Response {
         .into_response()
 }
 
+fn deny_system(claims: &pbx_core::auth::Claims) -> Option<axum::response::Response> {
+    crate::tenant::deny_if_missing_any(
+        claims,
+        &[
+            "system_view_info",
+            "system_view_cpu",
+            "system_view_ram",
+            "system_view_database",
+            "operator_panel_view",
+        ],
+    )
+    .map(|(s, j)| (s, j).into_response())
+}
+
 async fn system_metrics(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_system(&claims) {
+        return r;
+    }
     let mut body = match metrics_body(&claims).await {
         Ok(b) => b,
         Err(detail) => return db_unavailable(detail),
@@ -133,6 +150,9 @@ async fn system_metrics(
 async fn system_info(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_system(&claims) {
+        return r;
+    }
     let mut body = match metrics_body(&claims).await {
         Ok(b) => b,
         Err(detail) => return db_unavailable(detail),
@@ -157,6 +177,9 @@ async fn system_info(
 async fn system_status(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
+    if let Some(r) = deny_system(&claims) {
+        return r;
+    }
     // Reuse the honest FS probe shape (connected flag, never stubbed "ok").
     let fs = crate::fs_status_probe();
     let metrics = match metrics_body(&claims).await {

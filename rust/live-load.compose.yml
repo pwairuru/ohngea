@@ -90,7 +90,7 @@ services:
           memory: 4G
     ports:
       - "5060:5060/udp"
-      - "8022:8021"
+      - "127.0.0.1:8022:8021"
       # Merge note: compose APPENDS overlay ports and dedups identical
       # entries, so the base 16384-16386 entries merge with this range into
       # exactly 16384-17384 (verified via `create` -> 1001 udp bindings).

@@ -3,32 +3,53 @@ import { apiFetch } from "../lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
-import { toast } from "../lib/toast";
+import { toast, toastError } from "../lib/toast";
 
 export function Plugins() {
   const [plugins, setPlugins] = React.useState<any[]>([]);
   const [domains, setDomains] = React.useState<any[]>([]);
   const [selectedDomain, setSelectedDomain] = React.useState<string>("");
   const [domainPlugins, setDomainPlugins] = React.useState<any[]>([]);
+  const [pluginsError, setPluginsError] = React.useState<string | null>(null);
+  const [loadingPlugins, setLoadingPlugins] = React.useState(true);
 
   React.useEffect(() => {
-    apiFetch("/plugins").then((r) => setPlugins(r.data || r || [])).catch(() => {
-      // fallback mock if API not ready
-      setPlugins([
-        { name: "call_center", license: "MIT", description: "Queue wallboard", category: "advanced" },
-        { name: "fax", license: "MIT", description: "Fax queue", category: "advanced" },
-      ]);
+    let cancelled = false;
+    setLoadingPlugins(true);
+    apiFetch("/plugins").then((r) => {
+      if (cancelled) return;
+      setPlugins(Array.isArray(r) ? r : r?.data || []);
+      setPluginsError(null);
+    }).catch((err) => {
+      if (cancelled) return;
+      setPlugins([]);
+      setPluginsError(err?.message || "Failed to load plugins");
+      toastError(err);
+    }).finally(() => {
+      if (!cancelled) setLoadingPlugins(false);
     });
     apiFetch("/domains").then((r) => {
-      const list = Array.isArray(r) ? r : r.data || [];
+      if (cancelled) return;
+      const list = Array.isArray(r) ? r : r?.data || [];
       setDomains(list);
       if (list[0]) setSelectedDomain(list[0].domain_id);
     }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   React.useEffect(() => {
     if (!selectedDomain) return;
-    apiFetch(`/domains/${selectedDomain}/plugins`).then((r) => setDomainPlugins(r || [])).catch(() => {});
+    let cancelled = false;
+    apiFetch(`/domains/${encodeURIComponent(selectedDomain)}/plugins`).then((r) => {
+      if (cancelled) return;
+      setDomainPlugins(Array.isArray(r) ? r : r?.data || []);
+    }).catch((err) => {
+      if (!cancelled) {
+        setDomainPlugins([]);
+        toastError(err);
+      }
+    });
+    return () => { cancelled = true; };
   }, [selectedDomain]);
 
   const toggle = async (name: string, enabled: boolean) => {
@@ -36,9 +57,14 @@ export function Plugins() {
       toast("Pick domain first", { variant: "error" });
       return;
     }
-    await apiFetch(`/domains/${selectedDomain}/plugins/${name}?enabled=${!enabled}`, { method: "PUT" });
-    const updated = await apiFetch(`/domains/${selectedDomain}/plugins`);
-    setDomainPlugins(updated || []);
+    try {
+      const domainPart = encodeURIComponent(selectedDomain);
+      await apiFetch(`/domains/${domainPart}/plugins/${encodeURIComponent(name)}?enabled=${!enabled}`, { method: "PUT" });
+      const updated = await apiFetch(`/domains/${domainPart}/plugins`);
+      setDomainPlugins(Array.isArray(updated) ? updated : updated?.data || []);
+    } catch (err) {
+      toastError(err);
+    }
   };
 
   const isEnabled = (name: string) => {
@@ -71,19 +97,24 @@ export function Plugins() {
               <Badge>{p.license}</Badge>
             </div>
             <div className="text-xs text-muted-foreground mt-1">{p.description}</div>
-            <div className="text-xs mt-2">routes: <code>{(p.routes || []).join(", ") || `/api/v1/${p.name}`}</code></div>
+            <div className="text-xs mt-2">routes: <code>{(p.routes || []).join(", ") || `/api/v1/${encodeURIComponent(p.name)}`}</code></div>
             <div className="text-xs">category: {p.category}</div>
             <div className="mt-3 flex gap-2">
               <Badge className={isEnabled(p.name) ? "bg-green-600" : "bg-muted text-muted-foreground"}>{isEnabled(p.name) ? "enabled" : "disabled"}</Badge>
               <Button variant="outline" className="h-8 flex-1" onClick={() => toggle(p.name, isEnabled(p.name))}>{isEnabled(p.name) ? "Disable" : "Enable"}</Button>
-              <Button className="h-8" onClick={() => window.location.assign(`/api/v1/${p.name}`)}>Try API</Button>
+              <Button className="h-8" onClick={() => window.open(`/api/v1/${encodeURIComponent(p.name)}`, "_blank", "noopener,noreferrer")}>Try API</Button>
             </div>
             <div className="mt-2 text-xs">
-              <span className="text-muted-foreground">UI:</span> <code>frontend/src/plugins/{p.name}/App.tsx</code> lazy
+              <span className="text-muted-foreground">UI:</span> <code>frontend/src/plugins/{String(p.name).replace(/[^A-Za-z0-9_-]/g, "")}/App.tsx</code> lazy
             </div>
           </Card>
         ))}
-        {plugins.length===0 && <Card className="p-8 text-center text-muted-foreground col-span-full">No plugins found — check plugins/ dir</Card>}
+        {!loadingPlugins && pluginsError && (
+          <Card data-testid="plugins-error" className="p-8 text-center text-destructive border-destructive/50 col-span-full">
+            Could not load plugins: {pluginsError}
+          </Card>
+        )}
+        {!loadingPlugins && !pluginsError && plugins.length===0 && <Card className="p-8 text-center text-muted-foreground col-span-full">No plugins found — check plugins/ dir</Card>}
       </div>
 
       <Card>

@@ -452,13 +452,23 @@ async fn list_langs(Extension(c): Extension<Claims>) -> impl IntoResponse {
 }
 
 // ---------- software / notifications / databases (minimal CRUD) ----------
+fn ser_software(r: &software::Model) -> Value {
+    serde_json::json!({
+        "software_uuid": r.software_uuid,
+        "software_name": r.software_name,
+        "software_url": r.software_url,
+        "software_version": r.software_version,
+        "created_at": r.created_at,
+    })
+}
+
 async fn list_software(Extension(c): Extension<Claims>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "software_view") {
         return (s, j).into_response();
     }
     let db = crate::routing_db::conn().await;
     let rows = software::Entity::find().all(db).await.unwrap_or_default();
-    let data: Vec<Value> = rows.iter().map(|r| serde_json::json!({"software_uuid": r.software_uuid, "software_name": r.software_name, "software_url": r.software_url, "software_version": r.software_version, "created_at": r.created_at})).collect();
+    let data: Vec<Value> = rows.iter().map(ser_software).collect();
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
 }
 
@@ -529,6 +539,78 @@ async fn list_databases(Extension(c): Extension<Claims>) -> impl IntoResponse {
         })
         .collect();
     Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
+}
+
+#[tracing::instrument(skip(p), fields(id = %id))]
+async fn patch_software(
+    Extension(c): Extension<Claims>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    Json(p): Json<Value>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(&c, &["software_edit", "software_add"])
+    {
+        return (s, j).into_response();
+    }
+    if !p.is_object() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid body"})),
+        )
+            .into_response();
+    }
+    let db = crate::routing_db::conn().await;
+    let Some(row) = software::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap_or(None)
+    else {
+        tracing::warn!("software not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    };
+    let mut am: software::ActiveModel = row.into();
+    let mut touched = false;
+    for key in ["software_name", "software_url", "software_version"] {
+        let Some(v) = p.get(key) else { continue };
+        let next = if v.is_null() {
+            None
+        } else if let Some(s) = v.as_str() {
+            Some(s.to_owned())
+        } else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"detail": format!("invalid {key}")})),
+            )
+                .into_response();
+        };
+        match key {
+            "software_name" => am.software_name = Set(next),
+            "software_url" => am.software_url = Set(next),
+            _ => am.software_version = Set(next),
+        }
+        touched = true;
+    }
+    if !touched {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "invalid body"})),
+        )
+            .into_response();
+    }
+    match am.update(db).await {
+        Ok(r) => (StatusCode::OK, Json(ser_software(&r))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "software update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("update failed: {e}")})),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[tracing::instrument(fields(id = %id))]
@@ -788,7 +870,7 @@ pub fn menus_router() -> Router {
         )
         .route(
             "/api/v1/software/{id}",
-            axum::routing::delete(delete_software),
+            axum::routing::patch(patch_software).delete(delete_software),
         )
         .route(
             "/api/v1/notifications",

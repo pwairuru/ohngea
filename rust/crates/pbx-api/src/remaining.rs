@@ -37,6 +37,39 @@ fn esl() -> RealEs {
     RealEs::from_env()
 }
 
+fn unprocessable(detail: &str) -> axum::response::Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({"detail": detail})),
+    )
+        .into_response()
+}
+
+/// Single-token ESL argument guard for path params (call ids, conference
+/// names/members, registration uids): non-empty, bounded, and free of
+/// control/whitespace characters. The central `is_safe_esl_command` guard
+/// blocks newline framing; this also blocks argument splitting and implausible
+/// ids (UUIDs, `call-…`, `some-uid` all pass).
+fn is_safe_esl_arg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Conservative allowlist for originate legs (extensions/destinations):
+/// alphanumerics plus common dial/URI punctuation. Rejects `&`, braces,
+/// quotes, whitespace and control characters that could alter the originate
+/// command.
+fn is_safe_originate_leg(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'+' | b'-' | b'_' | b'.' | b'@' | b':' | b'/' | b'*' | b'#'
+                )
+        })
+}
+
 // ---- tones (Task 6; `fusionpbx/app/tones/app_config.php` parity) ----
 //
 // Tones are `v_vars` rows with `var_category = 'Tones'` (PHP destinations
@@ -73,8 +106,21 @@ async fn list_tones(Extension(claims): Extension<pbx_core::auth::Claims>) -> imp
 }
 
 async fn list_active_calls(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+            "active_calls_hangup",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
     // Honest live path (T7): live `show channels as json` unioned with the
     // mock transport, every row labeled with `source`. `?mock=1` forces the
     // legacy mock-only view. FS-down default is the labeled union
@@ -141,9 +187,24 @@ async fn list_active_calls(
         "stale": stale,
         "oldest_leg_age_secs": oldest,
     }))
+    .into_response()
 }
 
-async fn list_active_conferences() -> impl IntoResponse {
+async fn list_active_conferences(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "conference_active_view",
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
     // Mirrors `conference_list` over ESL; mock returns no rooms.
     let rooms = MockEs::default().conference_list("default");
     let data: Vec<Value> = rooms
@@ -151,7 +212,7 @@ async fn list_active_conferences() -> impl IntoResponse {
         .map(|(room, members)| serde_json::json!({"room": room, "members": members}))
         .collect();
     let total = data.len();
-    Json(serde_json::json!({"data": data, "total": total}))
+    Json(serde_json::json!({"data": data, "total": total})).into_response()
 }
 
 // ---- active_calls per-channel control (parity: app/active_calls/router.py) ----
@@ -159,7 +220,21 @@ async fn get_active_call(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    let _ = &claims;
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+            "active_calls_hangup",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     // Mirrors `uuid_exists {uid}` against the shared mock channel store
     // (same store `POST /api/v1/calls/originate` writes).
     match pbx_fs::esl::mock_channels()
@@ -194,6 +269,9 @@ async fn hangup_active_call(
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "active_calls_hangup") {
         return (s, j).into_response();
     }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     // Mirrors `uuid_kill {uid}`; also drops the mock leg so a later GET 404s.
     let _ = esl().api(&format!("uuid_kill {uid}"));
     let _ = pbx_fs::esl::mock_kill(&uid);
@@ -208,7 +286,16 @@ async fn hangup_active_call(
 async fn count_active_conferences(
     Extension(claims): Extension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
-    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "conference_active_view") {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "conference_active_view",
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+        ],
+    ) {
         return (s, j).into_response();
     }
     let rooms = MockEs::default().conference_list("default");
@@ -220,8 +307,20 @@ async fn list_conference_members(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(conf): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "conference_active_view") {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "conference_active_view",
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+        ],
+    ) {
         return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&conf) {
+        return unprocessable("invalid conference name");
     }
     // Best-effort `conference {name} xml_list` parse; mock transport has no
     // live rooms, so the snapshot is empty offline.
@@ -287,7 +386,16 @@ async fn conference_member_action(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path((conf, member, action)): axum::extract::Path<(String, String, String)>,
 ) -> impl IntoResponse {
-    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "conference_active_view") {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "conference_active_view",
+            "operator_panel_view",
+            "operator_panel_calls",
+            "operator_panel_conferences",
+            "switch_channels",
+        ],
+    ) {
         return (s, j).into_response();
     }
     if !valid_conf_action(&action) {
@@ -296,6 +404,9 @@ async fn conference_member_action(
             Json(serde_json::json!({"detail": format!("unknown conference action: {action}")})),
         )
             .into_response();
+    }
+    if !is_safe_esl_arg(&conf) || !is_safe_esl_arg(&member) {
+        return unprocessable("invalid conference or member");
     }
     // Mirrors `conference {name} {action} {member}` over ESL.
     let result = esl().api(&format!("conference {conf} {action} {member}"));
@@ -455,30 +566,47 @@ pub(crate) fn parse_show_registrations_json(text: &str) -> Vec<RegEntry> {
 
 /// Live registration snapshot: `(entries, fs_up)`. `fs_up` is false when
 /// ESL is unreachable (caller falls back to labeled mock data / empty).
-pub(crate) async fn live_registrations() -> (Vec<RegEntry>, bool) {
+/// Runs the blocking ESL TCP round-trip on the blocking pool so it cannot
+/// stall a Tokio worker thread.
+fn live_registrations_blocking() -> (Vec<RegEntry>, bool) {
     match esl().try_api("show registrations as json") {
         Some(reply) => (parse_show_registrations_json(&reply), true),
         None => (Vec::new(), false),
     }
 }
 
+pub(crate) async fn live_registrations() -> (Vec<RegEntry>, bool) {
+    tokio::task::spawn_blocking(live_registrations_blocking)
+        .await
+        .unwrap_or_default()
+}
+
 /// Union channel count for `/metrics` (no auth context): live + mock
-/// deduped by uuid. Returns `(channels, fs_up)`.
+/// deduped by uuid. Returns `(channels, fs_up)`. Blocking ESL I/O runs off
+/// the Tokio worker pool.
 pub(crate) async fn live_union_channel_count() -> (usize, bool) {
-    let client = esl();
-    match pbx_fs::esl::live_channels(&client) {
-        Some(live) => {
-            let mut seen: std::collections::HashSet<String> =
-                live.iter().map(|c| c.uuid.clone()).collect();
-            let mut n = live.len();
-            for c in pbx_fs::esl::mock_channels() {
-                if seen.insert(c.uuid.clone()) {
-                    n += 1;
+    let fallback = || (pbx_fs::esl::mock_channels().len(), false);
+    match tokio::task::spawn_blocking(|| {
+        let client = esl();
+        match pbx_fs::esl::live_channels(&client) {
+            Some(live) => {
+                let mut seen: std::collections::HashSet<String> =
+                    live.iter().map(|c| c.uuid.clone()).collect();
+                let mut n = live.len();
+                for c in pbx_fs::esl::mock_channels() {
+                    if seen.insert(c.uuid.clone()) {
+                        n += 1;
+                    }
                 }
+                (n, true)
             }
-            (n, true)
+            None => (pbx_fs::esl::mock_channels().len(), false),
         }
-        None => (pbx_fs::esl::mock_channels().len(), false),
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => fallback(),
     }
 }
 
@@ -501,8 +629,22 @@ pub(crate) async fn live_union_registration_count() -> (usize, bool) {
 }
 
 async fn list_registrations(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_view",
+            "operator_panel_calls",
+            "switch_registrations",
+            "registration_all",
+            "registration_domain",
+            "active_calls_hangup",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
     // Honest live path (T7): live `show registrations` + per-profile counts
     // + `stale` flag. `?mock=1` forces the legacy mock-only view; default
     // FS-down is the labeled union (`mock-fallback`, `stale: true`).
@@ -568,19 +710,37 @@ async fn list_registrations(
         "stale": stale,
         "by_profile": by_profile,
     }))
+    .into_response()
 }
 
 #[tracing::instrument(fields(uid = %uid))]
 async fn unregister_registration(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_manage",
+            "switch_registrations",
+            "registration_reload",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid registration uid");
+    }
     // Mirrors `sofia profile internal flush_inbound_reg <uid>` variants;
     // mock transport ACKs unconditionally.
     let _ = esl().api(&format!("sofia profile internal flush_inbound_reg {uid}"));
-    Json(serde_json::json!({"uid": uid, "action": "unregister", "success": true}))
+    Json(serde_json::json!({"uid": uid, "action": "unregister", "success": true})).into_response()
 }
 
-async fn operator_panel() -> impl IntoResponse {
+async fn operator_panel(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_view") {
+        return (s, j).into_response();
+    }
     let chans = pbx_fs::esl::mock_channels();
     let regs = pbx_fs::esl::mock_registrations();
     let channels: Vec<Value> = chans
@@ -594,129 +754,237 @@ async fn operator_panel() -> impl IntoResponse {
         "conferences": [],
         "total": channels.len(),
     }))
+    .into_response()
 }
 
 async fn originate_call(from: &str, to: &str) -> String {
     esl().originate(from, to)
 }
 
-async fn click_to_call_info() -> impl IntoResponse {
+async fn click_to_call_info(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    if let Some((s, j)) =
+        crate::tenant::deny_if_missing_any(&claims, &["click_to_call_view", "click_to_call_call"])
+    {
+        return (s, j).into_response();
+    }
     Json(serde_json::json!({
         "message": "POST /api/v1/click_to_call with {extension, number} to originate",
         "example": {"extension": "1001", "number": "1002"},
     }))
+    .into_response()
 }
 
 #[tracing::instrument(skip(payload))]
-async fn click_to_call_originate(Json(payload): Json<Value>) -> impl IntoResponse {
-    let src = payload
+async fn click_to_call_originate(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "click_to_call_call") {
+        return (s, j).into_response();
+    }
+    originate_from_payload(payload).await
+}
+
+async fn originate_from_payload(payload: Value) -> axum::response::Response {
+    let src_raw = payload
         .get("extension")
         .or_else(|| payload.get("src"))
         .or_else(|| payload.get("source"))
         .or_else(|| payload.get("from"))
         .and_then(|v| v.as_str())
         .unwrap_or("1001");
-    let Some(dest) = payload
+    if src_raw.chars().any(|c| c.is_control()) {
+        tracing::warn!("click to call rejected: invalid extension/src");
+        return unprocessable("invalid extension/src");
+    }
+    let src = src_raw.trim();
+    if src.is_empty() {
+        tracing::warn!("click to call rejected: extension/src required");
+        return unprocessable("extension/src required");
+    }
+    if !is_safe_originate_leg(src) {
+        tracing::warn!("click to call rejected: invalid extension/src");
+        return unprocessable("invalid extension/src");
+    }
+    let Some(dest_raw) = payload
         .get("number")
         .or_else(|| payload.get("dest"))
         .or_else(|| payload.get("destination"))
         .or_else(|| payload.get("to"))
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
     else {
         tracing::warn!("click to call rejected: destination/number required");
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"detail": "destination/number required"})),
-        );
+        return unprocessable("destination/number required");
     };
-    if src.trim().is_empty() {
-        tracing::warn!("click to call rejected: extension/src required");
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"detail": "extension/src required"})),
-        );
+    if dest_raw.chars().any(|c| c.is_control()) {
+        tracing::warn!("click to call rejected: invalid destination/number");
+        return unprocessable("invalid destination/number");
+    }
+    let dest = dest_raw.trim();
+    if dest.is_empty() {
+        tracing::warn!("click to call rejected: destination/number required");
+        return unprocessable("destination/number required");
+    }
+    if !is_safe_originate_leg(dest) {
+        tracing::warn!("click to call rejected: invalid destination/number");
+        return unprocessable("invalid destination/number");
     }
     let call_id = originate_call(src, dest).await;
     (
         StatusCode::CREATED,
         Json(serde_json::json!({"call_id": call_id, "from": src, "to": dest})),
     )
+        .into_response()
 }
 
 #[tracing::instrument(skip(payload))]
-async fn operator_originate(Json(payload): Json<Value>) -> impl IntoResponse {
-    click_to_call_originate(Json(payload)).await
+async fn operator_originate(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_originate") {
+        return (s, j).into_response();
+    }
+    originate_from_payload(payload).await
 }
 
 // ---- operator_panel live actions (parity: app/operator_panel/router.py) ----
-async fn operator_calls() -> impl IntoResponse {
+async fn operator_calls(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["operator_panel_view", "operator_panel_calls"],
+    ) {
+        return (s, j).into_response();
+    }
     let chans = pbx_fs::esl::mock_channels();
     let data: Vec<Value> = chans
         .iter()
         .map(|c| serde_json::json!({"call_id": c.uuid, "from": c.from, "to": c.to, "state": c.state}))
         .collect();
     let total = data.len();
-    Json(serde_json::json!({"data": data, "total": total}))
+    Json(serde_json::json!({"data": data, "total": total})).into_response()
 }
 
 #[tracing::instrument(fields(uid = %uid))]
-async fn op_hangup(axum::extract::Path(uid): axum::extract::Path<String>) -> impl IntoResponse {
+async fn op_hangup(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+    axum::extract::Path(uid): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_hangup") {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     let _ = esl().api(&format!("uuid_kill {uid}"));
     Json(serde_json::json!({"result": "hangup queued (ESL offline)", "call_uuid": uid}))
+        .into_response()
 }
 
 #[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_eavesdrop(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_eavesdrop") {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     let _ = payload;
     let _ = esl().api(&format!("uuid_eavesdrop {uid}"));
     Json(
         serde_json::json!({"result": "eavesdrop queued (ESL offline)", "call_uuid": uid, "action": "eavesdrop"}),
     )
+    .into_response()
 }
 
 #[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_coach(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_coach") {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     let _ = payload;
     let _ = esl().api(&format!("uuid_coach {uid}"));
     Json(
         serde_json::json!({"result": "coach queued (ESL offline)", "call_uuid": uid, "action": "coach"}),
     )
+    .into_response()
 }
 
 #[tracing::instrument(skip(payload), fields(uid = %uid))]
 async fn op_record(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "operator_panel_record") {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid call id");
+    }
     let _ = payload;
     let _ = esl().api(&format!("uuid_record {uid}"));
     Json(
         serde_json::json!({"result": "record queued (ESL offline)", "call_uuid": uid, "action": "record"}),
     )
+    .into_response()
 }
 
 #[tracing::instrument(fields(uid = %uid))]
 async fn provision_registration(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_manage",
+            "switch_registrations",
+            "registration_reload",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid registration uid");
+    }
     let _ = esl().api(&format!("sofia profile internal rescan {uid}"));
-    Json(serde_json::json!({"uid": uid, "action": "provision", "success": true}))
+    Json(serde_json::json!({"uid": uid, "action": "provision", "success": true})).into_response()
 }
 
 #[tracing::instrument(fields(uid = %uid))]
 async fn reboot_registration(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     axum::extract::Path(uid): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "operator_panel_manage",
+            "switch_registrations",
+            "registration_reload",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    if !is_safe_esl_arg(&uid) {
+        return unprocessable("invalid registration uid");
+    }
     let _ = esl().api(&format!("sofia profile internal reboot {uid}"));
-    Json(serde_json::json!({"uid": uid, "action": "reboot", "success": true}))
+    Json(serde_json::json!({"uid": uid, "action": "reboot", "success": true})).into_response()
 }
 
 // ---- webrtc credentials (parity: app/webrtc/credentials_router.py) ----
@@ -724,6 +992,12 @@ async fn webrtc_credentials(
     Extension(claims): Extension<pbx_core::auth::Claims>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["webrtc_view", "webrtc_add", "extension_view"],
+    ) {
+        return (s, j).into_response();
+    }
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
@@ -752,7 +1026,18 @@ async fn webrtc_credentials(
         )
             .into_response();
     };
-    let sip_domain = s.sip_domain.unwrap_or_else(|| "example.com".to_owned());
+    // Never fall back to a placeholder domain: an unset sip_domain means
+    // "this tenant's domain" (same bug class as the extension dial_string
+    // stamp — a wrong domain here points the WebPhone at nowhere).
+    let sip_domain = match s.sip_domain.filter(|u| !u.trim().is_empty()) {
+        Some(d) => d,
+        None => pbx_db::entities::domains::Entity::find_by_id(domain)
+            .one(db)
+            .await
+            .unwrap_or(None)
+            .map(|d| d.domain_name)
+            .unwrap_or_else(|| "example.com".to_owned()),
+    };
     if let Some(ext_val) = payload.get("extension").and_then(|v| v.as_str()) {
         if s.auth_mode != "extension" && s.auth_mode != "both" {
             return (
@@ -877,11 +1162,28 @@ async fn database_transactions(
 }
 
 #[tracing::instrument]
-async fn system_reload() -> impl IntoResponse {
-    // Prod issues `reloadxml` over ESL 8021 (+ sofia rescan on conf regen);
-    // here the shared EsClient falls back to the mock when FS is down.
-    let result = esl().reloadxml();
-    Json(serde_json::json!({"result": result, "success": true}))
+async fn system_reload(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "superadmin") {
+        return (s, j).into_response();
+    }
+    // Prod issues `reloadxml` over ESL 8021 (+ sofia rescan on conf regen).
+    // Use try_api directly so offline/mock-fallback is reported honestly
+    // instead of claiming success.
+    match esl().try_api("reloadxml") {
+        Some(resp) => {
+            let success = resp.contains("+OK") && !resp.contains("-ERR");
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"result": resp, "success": success})),
+            )
+                .into_response()
+        }
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({"result": "ESL unreachable", "success": false})),
+        )
+            .into_response(),
+    }
 }
 
 // ---- status-alias redirects (Python parity: app/status_aliases/router.py) ----
@@ -891,13 +1193,13 @@ async fn system_reload() -> impl IntoResponse {
 // target (`/cdr`, `/dialplans`, `/sip_profiles/status`, `/system/status`,
 // `/active_calls`) re-runs its own auth + domain filter. Cross-tenant reads
 // through an alias therefore 404/empty exactly like a direct read.
-// Live ESL routes below (`active_calls`, `active_conferences`,
+// Live ESL routes (`active_calls`, `active_conferences`,
 // `registrations`, `operator_panel/*`, `click_to_call`, fifo callers in
 // remaining_c) expose FreeSWITCH runtime state, which is global to the
-// switch — no per-domain row exists to filter. They stay auth-gated (401
-// without a token) and permissive for any valid JWT by design; per-route
-// permission gating for live actions (hangup/eavesdrop/originate) is a
-// follow-up (Python: operator_panel_* / active_calls_hangup perms).
+// switch — no per-domain row exists to filter. They require a valid JWT
+// (`require_tenant`) and per-route permissions (operator_panel_* /
+// active_calls_hangup / click_to_call_* / switch_registrations, superadmin
+// bypass); caller-controlled ESL arguments are validated before use.
 async fn alias_to(dst: &'static str) -> impl IntoResponse {
     axum::response::Redirect::to(dst)
 }

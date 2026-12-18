@@ -8,6 +8,45 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { Dialog, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Badge } from "../components/ui/badge";
 import { Pencil, Trash2, Users as UsersIcon, Shield, Plus, Copy, Key, Search } from "lucide-react";
+import { toast, toastError } from "../lib/toast";
+
+type PasswordPolicy = {
+  minLength: number;
+  requireNumber: boolean;
+  requireLowercase: boolean;
+  requireUppercase: boolean;
+  requireSpecial: boolean;
+};
+
+const DEFAULT_PASSWORD_POLICY: PasswordPolicy = {
+  minLength: 12,
+  requireNumber: true,
+  requireLowercase: true,
+  requireUppercase: true,
+  requireSpecial: false,
+};
+
+function parsePasswordPolicy(value: any): PasswordPolicy {
+  if (!value || typeof value !== "object") return DEFAULT_PASSWORD_POLICY;
+  const num = (...vals: any[]) => {
+    for (const v of vals) {
+      const n = typeof v === "string" ? Number(v) : v;
+      if (typeof n === "number" && Number.isFinite(n) && n > 0) return n;
+    }
+    return undefined;
+  };
+  const bool = (...vals: any[]) => {
+    for (const v of vals) if (typeof v === "boolean") return v;
+    return undefined;
+  };
+  return {
+    minLength: num(value.min_length, value.minLength, value.length, value.min, value.password_length) ?? DEFAULT_PASSWORD_POLICY.minLength,
+    requireNumber: bool(value.require_number, value.requireNumber, value.password_number) ?? DEFAULT_PASSWORD_POLICY.requireNumber,
+    requireLowercase: bool(value.require_lowercase, value.requireLowercase, value.password_lowercase) ?? DEFAULT_PASSWORD_POLICY.requireLowercase,
+    requireUppercase: bool(value.require_uppercase, value.requireUppercase, value.password_uppercase) ?? DEFAULT_PASSWORD_POLICY.requireUppercase,
+    requireSpecial: bool(value.require_special, value.requireSpecial, value.password_special) ?? DEFAULT_PASSWORD_POLICY.requireSpecial,
+  };
+}
 
 export function Users() {
   const [me, setMe] = React.useState<any>(null);
@@ -39,10 +78,13 @@ export function Users() {
   // dialogs
   const [userOpen, setUserOpen] = React.useState(false);
   const [importOpen, setImportOpen] = React.useState(false);
-  const [csvText, setCsvText] = React.useState("username,email,password\nalice,alice@example.com,Secret123!xxxx\n");
+  const [csvText, setCsvText] = React.useState("username,email,password\nalice,alice@example.com,\n");
   const [importResult, setImportResult] = React.useState<any>(null);
   const [editingUser, setEditingUser] = React.useState<any | null>(null);
   const [userForm, setUserForm] = React.useState({ username:"", email:"", password:"", password_confirm:"", enabled:true, user_status:"", user_type:"default", contact_uuid:"", user_language:"", user_time_zone:"", api_key:"", user_totp_secret:"", group_uuid_name:"", domain_id:"" });
+  const [totpDirty, setTotpDirty] = React.useState(false);
+  const [hasTotpSecret, setHasTotpSecret] = React.useState(false);
+  const [passwordPolicy, setPasswordPolicy] = React.useState<PasswordPolicy>(DEFAULT_PASSWORD_POLICY);
   // multi-group checkbox state: replaces single group_uuid_name select
   const [selectedGroups, setSelectedGroups] = React.useState<Set<string>>(new Set());
   // delegation helpers for group_level filtering
@@ -70,24 +112,35 @@ export function Users() {
   const [permsSearch, setPermsSearch] = React.useState("");
   const [permsView, setPermsView] = React.useState("");
 
-  // password strength: length 12 + number/lower/upper/special (defaults 12/true/true/true/false per app_config:119) — preserve Task 3 meter 36-54
-  // TODO: fetch password config from backend domain settings or /users/password-config; currently hardcoded 12/true/true/true/false matches backend defaults but backend can be customized per domain
+  // Fetch optional backend password policy; fall back to domain defaults (12 + number/lower/upper).
+  React.useEffect(() => {
+    let cancelled = false;
+    apiFetch("/users/password-config").then((r: any) => {
+      if (cancelled) return;
+      const raw = r && typeof r === "object" && r.data && !Array.isArray(r.data) ? r.data : r;
+      setPasswordPolicy(parsePasswordPolicy(raw));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  // password strength: defaults 12 + number/lower/upper (app_config:119) — preserve Task 3 meter 36-54
   const validatePassword = (pw: string) => {
     const errs: string[] = [];
-    if (pw.length < 12) errs.push("at least 12 characters");
-    if (!/\d/.test(pw)) errs.push("one number");
-    if (!/[a-z]/.test(pw)) errs.push("one lowercase");
-    if (!/[A-Z]/.test(pw)) errs.push("one uppercase");
+    if (pw.length < passwordPolicy.minLength) errs.push(`at least ${passwordPolicy.minLength} characters`);
+    if (passwordPolicy.requireNumber && !/\d/.test(pw)) errs.push("one number");
+    if (passwordPolicy.requireLowercase && !/[a-z]/.test(pw)) errs.push("one lowercase");
+    if (passwordPolicy.requireUppercase && !/[A-Z]/.test(pw)) errs.push("one uppercase");
+    if (passwordPolicy.requireSpecial && !/[^A-Za-z0-9]/.test(pw)) errs.push("one special character");
     return errs;
   };
   const pwErrors = React.useMemo(() => {
     if (!userForm.password) return [];
     return validatePassword(userForm.password);
-  }, [userForm.password]);
+  }, [userForm.password, passwordPolicy]);
   const isCreate = !editingUser;
   const passwordRequired = isCreate && !userForm.password;
   const isPasswordWeak = isCreate ? (passwordRequired || pwErrors.length > 0) : (userForm.password ? pwErrors.length > 0 : false);
-  const passwordScore = userForm.password ? 4 - pwErrors.length : 0;
+  const passwordScore = userForm.password ? Math.max(0, 4 - pwErrors.length) : 0;
 
   const loadMe = React.useCallback(()=>{ apiFetch("/auth/me").then(setMe).catch(()=>{}); },[]);
   const loadDomains = React.useCallback(()=>{ apiFetch("/domains").then((r:any)=> setDomains(r.data||r||[])).catch(()=>{}); },[]);
@@ -115,10 +168,12 @@ export function Users() {
     if (!userOpen) return;
     const ctrl = new AbortController();
     const q = contactSearch ? `?search=${encodeURIComponent(contactSearch)}&per_page=50` : `?per_page=50`;
-    apiFetch(`/contacts${q}`).then((r:any)=> {
+    apiFetch(`/contacts${q}`, { signal: ctrl.signal }).then((r:any)=> {
       if (ctrl.signal.aborted) return;
       setContacts(r.data||r||[]);
-    }).catch(()=> setContacts([]));
+    }).catch(()=> {
+      if (!ctrl.signal.aborted) setContacts([]);
+    });
     return ()=> ctrl.abort();
   },[userOpen, contactSearch]);
 
@@ -155,13 +210,13 @@ export function Users() {
     const ids = Array.from(usersSelected);
     if(ids.length===0) return;
     if(!confirm(`${action} ${ids.length} users?`)) return;
-    try { await apiFetch(`/users/bulk`, {method:"POST", body:JSON.stringify({action, ids})}); setUsersSelected(new Set()); loadUsers(); } catch(e:any){ alert(e.message); }
+    try { await apiFetch(`/users/bulk`, {method:"POST", body:JSON.stringify({action, ids})}); setUsersSelected(new Set()); loadUsers(); } catch(e:any){ toastError(e); }
   };
   const bulkGroups = async(action:string)=>{
     const ids = Array.from(groupsSelected);
     if(ids.length===0) return;
     if(!confirm(`${action} ${ids.length} groups?`)) return;
-    try { await apiFetch(`/groups/bulk`, {method:"POST", body:JSON.stringify({action, ids})}); setGroupsSelected(new Set()); loadGroups(); } catch(e:any){ alert(e.message); }
+    try { await apiFetch(`/groups/bulk`, {method:"POST", body:JSON.stringify({action, ids})}); setGroupsSelected(new Set()); loadGroups(); } catch(e:any){ toastError(e); }
   };
 
   // user CRUD parity with user_edit.php
@@ -172,6 +227,8 @@ export function Users() {
     setSelectedGroups(new Set());
     setContactSearch("");
     setShowApiKey(false);
+    setTotpDirty(false);
+    setHasTotpSecret(false);
     setUserOpen(true);
   };
   const startEditUser = async(u:any)=>{
@@ -182,8 +239,10 @@ export function Users() {
       username: full.username||"", email: full.email||"", password:"", password_confirm:"", enabled: !!full.enabled,
       user_status: full.user_status||"", user_type: full.user_type||"default",
       contact_uuid: full.contact_uuid||"", user_language: full.user_language||"", user_time_zone: full.user_time_zone||"",
-      api_key: full.api_key||"", user_totp_secret: full.user_totp_secret||"", group_uuid_name:"", domain_id: full.domain_id|| full.domain_uuid|| ""
+      api_key: full.api_key||"", user_totp_secret:"", group_uuid_name:"", domain_id: full.domain_id|| full.domain_uuid|| ""
     });
+    setTotpDirty(false);
+    setHasTotpSecret(Boolean(full.user_totp_secret || full.totp_enrolled));
     // populate selectedGroups from full.groups
     try {
       const gs = full.groups || [];
@@ -205,8 +264,9 @@ export function Users() {
           user_status: userForm.user_status||undefined, user_type: userForm.user_type,
           contact_uuid: userForm.contact_uuid||undefined,
           user_language: userForm.user_language||undefined, user_time_zone: userForm.user_time_zone||undefined,
-          api_key: userForm.api_key||undefined, user_totp_secret: userForm.user_totp_secret||undefined,
+          api_key: userForm.api_key||undefined,
         };
+        if(totpDirty && userForm.user_totp_secret) payload.user_totp_secret = userForm.user_totp_secret;
         if(userForm.password) { payload.password = userForm.password; payload.password_confirm = userForm.password_confirm; }
         // multi-group checkbox list: send groups array filtered by delegation
         if(selectedGroups.size>0) {
@@ -236,11 +296,11 @@ export function Users() {
         await apiFetch("/users", {method:"POST", body:JSON.stringify(payload)});
       }
       setUserOpen(false); setEditingUser(null); loadUsers(); loadGroups();
-    } catch(e:any){ alert(e.message); }
+    } catch(e:any){ toastError(e); }
   };
   const deleteUserSingle = async(u:any)=>{
     if(!confirm(`Delete user ${u.username}?`)) return;
-    try{ await apiFetch(`/users/${u.user_uuid}`, {method:"DELETE"}); loadUsers(); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/users/${u.user_uuid}`, {method:"DELETE"}); loadUsers(); } catch(e:any){ toastError(e); }
   };
 
   // group CRUD parity with group_edit.php
@@ -269,17 +329,17 @@ export function Users() {
         await apiFetch("/groups", {method:"POST", body:JSON.stringify(payload)});
       }
       setGroupOpen(false); setEditingGroup(null); loadGroups();
-    } catch(e:any){ alert(e.message); }
+    } catch(e:any){ toastError(e); }
   };
   const copyGroupSingle = async(g:any)=>{
-    try{ await apiFetch(`/groups/${g.group_uuid}/copy`, {method:"POST"}); loadGroups(); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/groups/${g.group_uuid}/copy`, {method:"POST"}); loadGroups(); } catch(e:any){ toastError(e); }
   };
   const toggleGroupSingle = async(g:any)=>{
-    try{ await apiFetch(`/groups/${g.group_uuid}/toggle`, {method:"POST"}); loadGroups(); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/groups/${g.group_uuid}/toggle`, {method:"POST"}); loadGroups(); } catch(e:any){ toastError(e); }
   };
   const deleteGroupSingle = async(g:any)=>{
     if(!confirm(`Delete group ${g.name}?`)) return;
-    try{ await apiFetch(`/groups/${g.group_uuid}`, {method:"DELETE"}); loadGroups(); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/groups/${g.group_uuid}`, {method:"DELETE"}); loadGroups(); } catch(e:any){ toastError(e); }
   };
 
   const openMembers = async(g:any)=>{
@@ -288,11 +348,11 @@ export function Users() {
   };
   const addMember = async()=>{
     if(!addMemberId || !membersGroup) return;
-    try{ await apiFetch(`/groups/${membersGroup.group_uuid}/users`, {method:"POST", body:JSON.stringify({user_uuid: addMemberId})}); const r = await apiFetch(`/groups/${membersGroup.group_uuid}/users`); setMembers(r.data||[]); loadGroups(); setAddMemberId(""); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/groups/${membersGroup.group_uuid}/users`, {method:"POST", body:JSON.stringify({user_uuid: addMemberId})}); const r = await apiFetch(`/groups/${membersGroup.group_uuid}/users`); setMembers(r.data||[]); loadGroups(); setAddMemberId(""); } catch(e:any){ toastError(e); }
   };
   const removeMember = async(uid:string)=>{
     if(!membersGroup) return;
-    try{ await apiFetch(`/groups/${membersGroup.group_uuid}/users/${uid}`, {method:"DELETE"}); const r = await apiFetch(`/groups/${membersGroup.group_uuid}/users`); setMembers(r.data||[]); loadGroups(); } catch(e:any){ alert(e.message); }
+    try{ await apiFetch(`/groups/${membersGroup.group_uuid}/users/${uid}`, {method:"DELETE"}); const r = await apiFetch(`/groups/${membersGroup.group_uuid}/users`); setMembers(r.data||[]); loadGroups(); } catch(e:any){ toastError(e); }
   };
   const bulkRemoveMembers = async()=>{
     // members dialog bulk remove uses checkbox_all — legacy handles checkbox_all flag
@@ -358,9 +418,9 @@ export function Users() {
     const permission_names = permsList.filter((p:any)=> p.assigned).map((p:any)=> p.name);
     try{
       await apiFetch(`/groups/${permsGroup.group_uuid}/permissions`, {method:"PUT", body:JSON.stringify({permission_uuids: assigned, permission_names, permission_protected, protected_map, items})});
-      alert("Permissions saved");
+      toast("Permissions saved", { variant: "success" });
       setPermsOpen(false); loadGroups();
-    } catch(e:any){ alert(e.message); }
+    } catch(e:any){ toastError(e); }
   };
 
   // timezones / languages for user edit
@@ -517,7 +577,7 @@ export function Users() {
                     <TableCell className="text-xs">{u.contact_organization||"-"}</TableCell>
                     <TableCell className="text-xs">{u.contact_name||"-"}</TableCell>
                     <TableCell className="text-xs max-w-[150px] truncate">{u.contact_note||u.email||"-"}</TableCell>
-                    <TableCell className="text-center"><Button variant="ghost" size="sm" className="h-6" onClick={async()=>{ try{ await apiFetch(`/users/${u.user_uuid}`, {method:"PATCH", body:JSON.stringify({enabled: !u.enabled})}); loadUsers(); } catch(e:any){ alert(e.message); } }}>{u.enabled?"true":"false"}</Button></TableCell>
+                    <TableCell className="text-center"><Button variant="ghost" size="sm" className="h-6" onClick={async()=>{ try{ await apiFetch(`/users/${u.user_uuid}`, {method:"PATCH", body:JSON.stringify({enabled: !u.enabled})}); loadUsers(); } catch(e:any){ toastError(e); } }}>{u.enabled?"true":"false"}</Button></TableCell>
                     <TableCell><div className="flex gap-1"><Button variant="ghost" className="h-7 w-7 p-0" onClick={()=> startEditUser(u)}><Pencil className="h-4 w-4"/></Button><Button variant="ghost" className="h-7 w-7 p-0 text-destructive" onClick={()=> deleteUserSingle(u)}><Trash2 className="h-4 w-4"/></Button></div></TableCell>
                   </TableRow>
                 ))}
@@ -554,7 +614,7 @@ export function Users() {
             <div><Label>Username *</Label><Input value={userForm.username} onChange={e=> setUserForm({...userForm, username:e.target.value})} placeholder="alice" required /></div>
             <div>
               <Label>{editingUser?"New Password (leave blank to keep)":"Password *"}</Label>
-              <Input type="password" value={userForm.password} onChange={e=> setUserForm({...userForm, password:e.target.value})} required={isCreate} placeholder={isCreate?"min 12 chars, number, lower, upper":""} />
+              <Input type="password" value={userForm.password} onChange={e=> setUserForm({...userForm, password:e.target.value})} required={isCreate} placeholder={isCreate?`min ${passwordPolicy.minLength} chars, number, lower, upper`:""} />
               {userForm.password ? (
                 <div className="mt-2 space-y-1">
                   <div className="flex gap-1">
@@ -569,7 +629,7 @@ export function Users() {
                   )}
                 </div>
               ) : isCreate ? (
-                <p className="text-xs text-muted-foreground mt-1">Password required — min 12 chars with number, lowercase, uppercase</p>
+                <p className="text-xs text-muted-foreground mt-1">Password required — min {passwordPolicy.minLength} chars with number, lowercase, uppercase</p>
               ) : null}
             </div>
             <div><Label>Confirm Password</Label><Input type="password" value={userForm.password_confirm} onChange={e=> setUserForm({...userForm, password_confirm:e.target.value})} /></div>
@@ -594,7 +654,15 @@ export function Users() {
                 <Button type="button" variant="outline" size="sm" onClick={()=> setShowApiKey(v=>!v)}>{showApiKey ? "Hide" : "View"}</Button>
               </div>
             </div>
-            <div><Label>TOTP Secret</Label><Input value={userForm.user_totp_secret} onChange={e=> setUserForm({...userForm, user_totp_secret:e.target.value})} placeholder="JBSWY3DPE..."/></div>
+            <div>
+              <Label>TOTP Secret</Label>
+              <Input
+                value={userForm.user_totp_secret}
+                onChange={e=>{ setUserForm({...userForm, user_totp_secret:e.target.value}); setTotpDirty(true); }}
+                placeholder={hasTotpSecret && !userForm.user_totp_secret ? "Configured — enter new secret to replace" : "JBSWY3DPE..."}
+                autoComplete="off"
+              />
+            </div>
             <div className="flex items-center gap-2"><input type="checkbox" checked={userForm.enabled} onChange={e=> setUserForm({...userForm, enabled:e.target.checked})} className="h-4 w-4"/><Label>{userForm.enabled?"Enabled":"Disabled"}</Label></div>
             <div className="md:col-span-2">
               <Label>Assign Groups (delegation: group_level &lt; my_level || my_groups includes)</Label>
@@ -680,7 +748,7 @@ export function Users() {
           <div className="border rounded p-2 max-h-32 overflow-auto font-mono text-xs">
             {csvText.split("\n").slice(0, 4).map((l, i)=> <div key={i} className={i===0?"font-bold":""}>{l}</div>)}
           </div>
-          <Button onClick={async()=>{ try{ const r = await apiFetch(`/users/import`, {method:"POST", body:JSON.stringify({csv: csvText})}); setImportResult(r); loadUsers(); } catch(e:any){ alert(e.message); } }} className="w-full">Run Import</Button>
+          <Button onClick={async()=>{ try{ const r = await apiFetch(`/users/import`, {method:"POST", body:JSON.stringify({csv: csvText})}); setImportResult(r); loadUsers(); } catch(e:any){ toastError(e); } }} className="w-full">Run Import</Button>
           {importResult && <pre className="text-xs bg-muted p-2 rounded overflow-auto max-h-40">{JSON.stringify({imported: importResult.imported, total: importResult.total, errors: (importResult.errors||[]).slice(0,5)}, null, 2)}</pre>}
         </div>
       </Dialog>

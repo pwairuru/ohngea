@@ -38,6 +38,10 @@ ohngea_precmd() {
     # Only the log dir is created/chowned here — never /var/run itself
     # (install -d -o would chown the system run dir; observed once).
     install -d -o ${ohngea_run_as} -g ${ohngea_run_as} -m 755 /var/log/ohngea
+    # This root rc script sources the env file. ohngea_init installs it
+    # root-owned root:ohngea 0640 so the service user can read (via group
+    # ohngea) but cannot write it — never make the env file ohngea-writable,
+    # or the service account could inject shell into root's rc path.
     if [ -f "${ohngea_env_file}" ]; then
         set -a
         . "${ohngea_env_file}"

@@ -1254,8 +1254,11 @@ pub(crate) fn destination_spec(
         // needle the live suite asserts: `^ext$` + `transfer`).
         None => ("transfer".to_owned(), format!("{number} XML {ctx}")),
     };
+    let field_esc = crate::ring_groups::fanout_escape(field);
+    let expression_esc = crate::ring_groups::fanout_escape(expression);
+    let action_esc = crate::ring_groups::fanout_escape(&action);
     let xml = format!(
-        "<extension name=\"{}\" continue=\"false\" uuid=\"{}\">\n\t<condition field=\"{field}\" expression=\"{expression}\">\n\t\t<action application=\"{action}\" data=\"{}\"/>\n\t</condition>\n</extension>\n",
+        "<extension name=\"{}\" continue=\"false\" uuid=\"{}\">\n\t<condition field=\"{field_esc}\" expression=\"{expression_esc}\">\n\t\t<action application=\"{action_esc}\" data=\"{}\"/>\n\t</condition>\n</extension>\n",
         crate::ring_groups::fanout_escape(name),
         dialplan_uuid,
         crate::ring_groups::fanout_escape(&action_data),
@@ -1292,24 +1295,14 @@ pub(crate) async fn sync_destination_dialplan(
     crate::ring_groups::sync_app_dialplan(db, domain, id, spec).await
 }
 
-/// Delete the linked destination `dialplans` row (by id — global rows carry
-/// no domain) + invalidate + `reloadxml`.
-pub(crate) async fn delete_destination_dialplan(db: &sea_orm::DatabaseConnection, id: uuid::Uuid) {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
-        .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(id))
-        .exec(db)
-        .await;
-    if let Ok(Some(row)) = pbx_db::entities::dialplans::Entity::find_by_id(id)
-        .one(db)
-        .await
-    {
-        use sea_orm::ActiveModelTrait;
-        let am: pbx_db::entities::dialplans::ActiveModel = row.into();
-        let _ = am.delete(db).await;
-    }
-    crate::fs_xml::invalidate_cache();
-    crate::fs_xml::propagate_esl(&["reloadxml"]);
+/// Delete the linked destination `dialplans` row (tenant/global-scoped by
+/// the destination's own domain) + invalidate + `reloadxml`.
+pub(crate) async fn delete_destination_dialplan(
+    db: &sea_orm::DatabaseConnection,
+    domain: Option<uuid::Uuid>,
+    id: uuid::Uuid,
+) {
+    crate::ring_groups::delete_app_dialplan(db, domain, id).await;
 }
 
 #[tracing::instrument(skip(payload))]
@@ -1342,10 +1335,16 @@ async fn create_destination(
     };
     let now = crate::routing_db::now();
     // PHP mints the dialplan row alongside the destination (`dialplan_uuid`
-    // passthrough when the client supplies one).
-    let dp_id = s(&payload, &["dialplan_uuid"])
-        .and_then(|v| v.parse::<uuid::Uuid>().ok())
-        .unwrap_or_else(uuid::Uuid::now_v7);
+    // passthrough only for an owned/free UUID).
+    let supplied_dp = s(&payload, &["dialplan_uuid"]);
+    let dp_id =
+        match crate::ring_groups::resolve_supplied_dialplan(db, domain, supplied_dp.as_deref())
+            .await
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => uuid::Uuid::now_v7(),
+            Err(e) => return e.into_response(),
+        };
     let dest_id = crate::routing_db::new_uuid();
     let am = destinations::ActiveModel {
         destination_uuid: Set(dest_id.clone()),
@@ -1553,6 +1552,8 @@ async fn patch_destination(
         )
             .into_response();
     }
+    let old_domain = r.domain_id;
+    let mut target_domain = old_domain;
     let mut am: destinations::ActiveModel = r.into();
     // PHP `destination_domain` parity: holders may re-home to another
     // tenant (valid UUID only — never global via this path).
@@ -1565,7 +1566,10 @@ async fn patch_destination(
     {
         if crate::tenant::sees_domain_nulls(&claims, "destination_domain") {
             match v.parse::<uuid::Uuid>() {
-                Ok(id) => am.domain_id = Set(Some(id)),
+                Ok(id) => {
+                    am.domain_id = Set(Some(id));
+                    target_domain = Some(id);
+                }
                 Err(_) => {
                     tracing::warn!("destination update rejected: domain_uuid must be a UUID");
                     return (
@@ -1577,6 +1581,16 @@ async fn patch_destination(
             }
         }
     }
+    let supplied_dp_raw = s(&payload, &["dialplan_uuid"]);
+    let supplied_dp = if let Some(raw) = supplied_dp_raw.as_deref() {
+        match crate::ring_groups::resolve_supplied_dialplan(db, target_domain, Some(raw)).await {
+            Ok(Some(id)) => Some(id),
+            Ok(None) => None,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        None
+    };
     if let Some(v) = s(&payload, &["destination_number", "destination", "number"]) {
         am.destination_number = Set(v);
     }
@@ -1611,8 +1625,10 @@ async fn patch_destination(
     if let Some(v) = s(&payload, &["destination_email"]) {
         am.destination_email = Set(Some(v));
     }
+    if let Some(dp) = supplied_dp {
+        am.dialplan_uuid = Set(Some(dp.to_string()));
+    }
     for key in [
-        "dialplan_uuid",
         "fax_uuid",
         "user_uuid",
         "group_uuid",
@@ -1632,7 +1648,6 @@ async fn patch_destination(
     ] {
         if let Some(v) = s(&payload, &[key]) {
             match key {
-                "dialplan_uuid" => am.dialplan_uuid = Set(Some(v)),
                 "fax_uuid" => am.fax_uuid = Set(Some(v)),
                 "user_uuid" => am.user_uuid = Set(Some(v)),
                 "group_uuid" => am.group_uuid = Set(Some(v)),
@@ -1678,6 +1693,9 @@ async fn patch_destination(
                 .as_deref()
                 .and_then(|v| v.parse::<uuid::Uuid>().ok())
                 .unwrap_or_else(uuid::Uuid::now_v7);
+            if old_domain != r.domain_id {
+                crate::ring_groups::move_dialplan_domain(db, dp_id, old_domain, r.domain_id).await;
+            }
             let full_number = format!(
                 "{}{}",
                 r.destination_area_code.clone().unwrap_or_default(),
@@ -1704,11 +1722,12 @@ async fn patch_destination(
             );
             if let Err(e) = sync_destination_dialplan(db, r.domain_id, dp_id, &spec).await {
                 tracing::error!(error = %e, "destination update failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"detail": e})),
-                )
-                    .into_response();
+                let status = if e.contains("not found for tenant") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return (status, Json(serde_json::json!({"detail": e}))).into_response();
             }
             // Persist the minted link for legacy rows that had none (or a
             // non-UUID value).
@@ -1752,10 +1771,11 @@ async fn delete_destination(
                 .dialplan_uuid
                 .clone()
                 .and_then(|v| v.parse::<uuid::Uuid>().ok());
+            let dp_domain = r.domain_id;
             let am: destinations::ActiveModel = r.into();
             let _ = am.delete(db).await;
             if let Some(dp) = dp_link {
-                delete_destination_dialplan(db, dp).await;
+                delete_destination_dialplan(db, dp_domain, dp).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -2657,6 +2677,7 @@ async fn patch_time_condition(
             return unprocessable("extension required").into_response();
         }
     }
+    let old_domain = r.domain_id;
     let mut am: time_conditions::ActiveModel = r.into();
     // PHP `time_condition_domain` parity: perm holders may re-home the row (UUID string)
     // or globalize it (empty string); otherwise the domain is untouched.
@@ -2752,10 +2773,24 @@ async fn patch_time_condition(
                 .or_else(|| payload.get("order"))
                 .and_then(|v| v.as_i64())
                 .map(|v| v as i32);
-            let existing = r
+            let existing_raw = r
                 .dialplan_uuid
                 .as_deref()
                 .and_then(|s| s.parse::<uuid::Uuid>().ok());
+            let existing = match existing_raw {
+                Some(id) => {
+                    if old_domain != r.domain_id {
+                        crate::ring_groups::move_dialplan_domain(db, id, old_domain, r.domain_id)
+                            .await;
+                    }
+                    if crate::ring_groups::dialplan_scope_ok(db, id, r.domain_id).await {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             let dp_id = crate::dialplans::sync_tc_dialplan(
                 db,
                 r.domain_id,
@@ -2824,7 +2859,9 @@ async fn delete_time_condition(
                 .as_deref()
                 .and_then(|s| s.parse::<uuid::Uuid>().ok())
             {
-                crate::dialplans::delete_tc_dialplan(db, dp).await;
+                if crate::ring_groups::dialplan_scope_ok(db, dp, r.domain_id).await {
+                    crate::dialplans::delete_tc_dialplan(db, dp).await;
+                }
             }
             let am: time_conditions::ActiveModel = r.into();
             let _ = am.delete(db).await;
@@ -2866,4 +2903,34 @@ pub fn spillover_a_router() -> Router {
         .merge(follow_me_router())
         .merge(call_forward_router())
         .merge(time_conditions_router())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destination_spec;
+
+    #[test]
+    fn destination_spec_escapes_xml_attributes() {
+        let id = uuid::Uuid::now_v7();
+        let spec = destination_spec(
+            "n\"<x>",
+            "100",
+            "^1\"<&>$",
+            Some("dest\"<field>"),
+            None,
+            true,
+            None,
+            "inbound",
+            None,
+            Some("app\"<a>"),
+            Some("data&<>'"),
+            &id,
+        );
+        let xml = spec.xml;
+        assert!(!xml.contains("<x>") && !xml.contains("<field>") && !xml.contains("<a>"));
+        assert!(xml.contains("n&quot;&lt;x&gt;"));
+        assert!(xml.contains("dest&quot;&lt;field&gt;"));
+        assert!(xml.contains("^1&quot;&lt;&amp;&gt;$"));
+        assert!(xml.contains("app&quot;&lt;a&gt;"));
+    }
 }

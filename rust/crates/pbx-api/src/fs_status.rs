@@ -62,13 +62,35 @@ fn fs_status_body() -> serde_json::Value {
     })
 }
 
-async fn freeswitch_status() -> Json<serde_json::Value> {
-    Json(fs_status_body())
+async fn freeswitch_status(
+    AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "system_status_sofia_status",
+            "operator_panel_view",
+            "system_view_info",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
+    Json(fs_status_body()).into_response()
 }
 
 async fn sip_profiles_status(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &[
+            "sip_profile_view",
+            "system_status_sofia_status",
+            "operator_panel_view",
+        ],
+    ) {
+        return (s, j).into_response();
+    }
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
     let profiles = pbx_db::entities::sip_profiles::Entity::find()
@@ -119,6 +141,7 @@ async fn sip_profiles_status(
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "profiles": data,
     }))
+    .into_response()
 }
 
 pub fn fs_status_router() -> Router {

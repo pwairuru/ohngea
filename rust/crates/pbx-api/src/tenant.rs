@@ -229,6 +229,23 @@ pub async fn require_fs_or_tenant(
     if let Some(token) = bearer_or_cookie_token(req.headers()) {
         let claims =
             pbx_core::auth::decode_test_token(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        // A pre-auth MFA challenge is not a session (tenant XML callers
+        // included): never let it mint the FS service identity or reach a
+        // handler through the bearer path.
+        if pbx_core::auth::is_mfa_pending(&claims) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        // Directory/dialplan/configuration XML contains SIP and voicemail
+        // credentials, gateway passwords and platform settings. A manual
+        // bearer fetch is therefore platform-admin only; the switch itself
+        // authenticates via the Basic FS service identity below.
+        if !(claims
+            .permissions
+            .iter()
+            .any(|p| p == "superadmin" || p == "*"))
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let db = crate::routing_db::conn().await;
         crate::routing_db::set_tenant(db, &claims).await;
         req.extensions_mut().insert(claims);
@@ -290,6 +307,12 @@ pub async fn require_tenant(
 ) -> Result<Response, StatusCode> {
     let token = bearer_or_cookie_token(req.headers()).ok_or(StatusCode::UNAUTHORIZED)?;
     let claims = pbx_core::auth::decode_test_token(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // Pre-auth MFA challenge tokens carry only `mfa:pending`; they must
+    // never pass a tenant guard (handlers without a permission gate would
+    // otherwise accept them).
+    if pbx_core::auth::is_mfa_pending(&claims) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     // Per-request RLS scoping (`app/db.py::set_tenant` parity): best-effort
     // `SET LOCAL app.domain_uuid` on the shared pool + stash claims for
     // handler-level tenant txns (FORCE RLS requires txn-scoped GUC).

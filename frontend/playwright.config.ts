@@ -24,15 +24,19 @@ export default defineConfig({
   // E2E: 60s global (was 30s). Dev server + single worker + 49-route loop
   // exceeds 30s environmentally; no API 5xx observed (endpoints ≤10ms).
   timeout: 60 * 1000,
+  // Auth responses carry large permission-bearing JWTs; under a loaded dev
+  // workstation the first UI login can exceed Playwright's 5s expect default.
+  expect: { timeout: 10 * 1000 },
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
   workers: 1,
   reporter: "list",
   use: {
-    baseURL: apiBaseURL(),
+    baseURL: process.env.E2E_API || apiBaseURL(),
     trace: "on-first-retry",
-    headless: true,
+    // Project preference: always run Playwright headed on the dev workstation.
+    headless: false,
   },
   projects: [
     {
@@ -49,10 +53,7 @@ export default defineConfig({
       use: { ...devices["Pixel 7"] },
     },
   ],
-  // webServer disabled — api already running on 8000 serving frontend/dist
-  // webServer: {
-  //   command: "npm run dev",
-  //   port: 5173,
-  //   reuseExistingServer: !process.env.CI,
-  // },
+  // E2E harness: start the API on API_PORT (default 8010) and Vite dev
+  // (`npm run dev`, proxying /api to API_PORT), then point E2E_API at Vite
+  // (e.g. E2E_API=http://localhost:5173 npx playwright test --headed).
 });

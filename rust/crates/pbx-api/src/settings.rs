@@ -13,7 +13,10 @@
 //! editor + per-user settings (user_settings GET/PUT live in `users.rs`).
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
+};
 
 // ---- models ----
 use pbx_db::entities::{default_settings, domain_settings};
@@ -49,25 +52,6 @@ struct DefaultSettingCreate {
     default_setting_description: Option<String>,
     #[serde(default)]
     description: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct SettingsListQuery {
-    #[serde(default)]
-    show: Option<String>,
-    #[serde(default = "d_page")]
-    page: u64,
-    #[serde(default = "d_per_page")]
-    per_page: u64,
-    #[serde(default)]
-    q: Option<String>,
-}
-
-fn d_page() -> u64 {
-    1
-}
-fn d_per_page() -> u64 {
-    20
 }
 
 fn pick(primary: &Option<String>, alias: &Option<String>) -> Option<String> {
@@ -158,38 +142,107 @@ async fn create_default_setting(
 
 async fn list_default_settings(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<SettingsListQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "default_setting_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = crate::PageQuery {
-        show: None,
-        page: pq.page,
-        per_page: pq.per_page,
-    }
-    .normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
+    use default_settings::Column as DsCol;
     let mut sel = default_settings::Entity::find();
-    if let Some(q) = pq.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pat = format!("%{q}%");
-        sel = sel.filter(
-            sea_orm::Condition::any()
-                .add(default_settings::Column::DefaultSettingCategory.like(pat.clone()))
-                .add(default_settings::Column::DefaultSettingName.like(pat.clone()))
-                .add(default_settings::Column::DefaultSettingValue.like(pat)),
-        );
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                DsCol::DefaultSettingCategory,
+                DsCol::DefaultSettingSubcategory,
+                DsCol::DefaultSettingName,
+                DsCol::DefaultSettingValue,
+                DsCol::DefaultSettingDescription,
+            ],
+            q,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "category" | "default_setting_category" => {
+                Some(ci_equals(DsCol::DefaultSettingCategory, value))
+            }
+            "subcategory" | "default_setting_subcategory" => {
+                Some(ci_equals(DsCol::DefaultSettingSubcategory, value))
+            }
+            "name" | "default_setting_name" => Some(ci_equals(DsCol::DefaultSettingName, value)),
+            "value" | "default_setting_value" => Some(ci_equals(DsCol::DefaultSettingValue, value)),
+            "description" | "default_setting_description" => {
+                Some(ci_equals(DsCol::DefaultSettingDescription, value))
+            }
+            "enabled" | "default_setting_enabled" => {
+                parse_bool(value).map(|v| DsCol::DefaultSettingEnabled.eq(v))
+            }
+            "order" | "default_setting_order" => value
+                .parse::<i32>()
+                .ok()
+                .map(|v| DsCol::DefaultSettingOrder.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("category");
+    sel = match sort_key {
+        "category" | "default_setting_category" => {
+            sel.order_by(DsCol::DefaultSettingCategory, order.clone())
+        }
+        "subcategory" | "default_setting_subcategory" => {
+            sel.order_by(DsCol::DefaultSettingSubcategory, order.clone())
+        }
+        "name" | "default_setting_name" => sel.order_by(DsCol::DefaultSettingName, order.clone()),
+        "value" | "default_setting_value" => {
+            sel.order_by(DsCol::DefaultSettingValue, order.clone())
+        }
+        "order" | "default_setting_order" => {
+            sel.order_by(DsCol::DefaultSettingOrder, order.clone())
+        }
+        "enabled" | "default_setting_enabled" => {
+            sel.order_by(DsCol::DefaultSettingEnabled, order.clone())
+        }
+        "description" | "default_setting_description" => {
+            sel.order_by(DsCol::DefaultSettingDescription, order.clone())
+        }
+        "created_at" => sel.order_by(DsCol::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(DsCol::UpdatedAt, order.clone()),
+        "default_setting_uuid" => sel.order_by(DsCol::DefaultSettingUuid, order.clone()),
+        _ => sel.order_by(DsCol::DefaultSettingCategory, order.clone()),
+    };
+    if sort_key != "default_setting_uuid" {
+        sel = sel.order_by(DsCol::DefaultSettingUuid, order.clone());
     }
     let paginator = sel.paginate(db, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser).collect();
     (
-        crate::paged_headers("/api/v1/default_settings", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/default_settings",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()
@@ -459,25 +512,29 @@ async fn create_domain_setting(
 
 async fn list_domain_settings(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<SettingsListQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "domain_setting_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = crate::PageQuery {
-        show: None,
-        page: pq.page,
-        per_page: pq.per_page,
-    }
-    .normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
-    let show_all = crate::tenant::wants_all(&claims, pq.show.as_deref(), "domain_setting_all");
+    let show_all = lq.wants_all(&claims, "domain_setting_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(_) => {
             return (
-                crate::paged_headers("/api/v1/domain_settings", page, per_page, 0),
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/domain_settings",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
                 Json(crate::paged_body(
                     Vec::<serde_json::Value>::new(),
                     0,
@@ -492,28 +549,78 @@ async fn list_domain_settings(
         crate::routing_db::set_tenant_all(&txn).await;
     }
     let domain_id = crate::routing_db::tenant_domain(db, &claims).await;
+    use domain_settings::Column as DmCol;
     let mut sel = domain_settings::Entity::find();
     if !show_all {
-        sel = sel.filter(domain_settings::Column::DomainId.eq(domain_id));
+        sel = sel.filter(DmCol::DomainId.eq(domain_id));
     }
-    if let Some(q) = pq.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pat = format!("%{q}%");
-        sel = sel.filter(
-            sea_orm::Condition::any()
-                .add(domain_settings::Column::Category.like(pat.clone()))
-                .add(domain_settings::Column::Key.like(pat.clone()))
-                .add(domain_settings::Column::Value.like(pat)),
-        );
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                DmCol::Category,
+                DmCol::Subcategory,
+                DmCol::Key,
+                DmCol::Value,
+            ],
+            q,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "category" | "domain_setting_category" => Some(ci_equals(DmCol::Category, value)),
+            "subcategory" | "domain_setting_subcategory" => {
+                Some(ci_equals(DmCol::Subcategory, value))
+            }
+            "key" | "name" | "domain_setting_name" => Some(ci_equals(DmCol::Key, value)),
+            "value" | "domain_setting_value" => Some(ci_equals(DmCol::Value, value)),
+            "enabled" | "domain_setting_enabled" => parse_bool(value).map(|v| DmCol::Enabled.eq(v)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| DmCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("category");
+    sel = match sort_key {
+        "category" | "domain_setting_category" => sel.order_by(DmCol::Category, order.clone()),
+        "subcategory" | "domain_setting_subcategory" => {
+            sel.order_by(DmCol::Subcategory, order.clone())
+        }
+        "key" | "name" | "domain_setting_name" => sel.order_by(DmCol::Key, order.clone()),
+        "value" | "domain_setting_value" => sel.order_by(DmCol::Value, order.clone()),
+        "enabled" | "domain_setting_enabled" => sel.order_by(DmCol::Enabled, order.clone()),
+        "created_at" => sel.order_by(DmCol::CreatedAt, order.clone()),
+        "id" | "domain_setting_uuid" => sel.order_by(DmCol::Id, order.clone()),
+        _ => sel.order_by(DmCol::Category, order.clone()),
+    };
+    if sort_key != "id" && sort_key != "domain_setting_uuid" {
+        sel = sel.order_by(DmCol::Id, order.clone());
     }
     let paginator = sel.paginate(&txn, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(dser).collect();
     (
-        crate::paged_headers("/api/v1/domain_settings", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/domain_settings",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()

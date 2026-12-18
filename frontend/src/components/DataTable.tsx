@@ -15,7 +15,7 @@ type SortState = { key: string; order: "asc" | "desc" } | null;
 export function DataTable<T extends Record<string, any>>({
   resource, columns, rowKey, rowActions, perPage = 20,
   emptyTitle = "Nothing here yet", emptyDescription, emptyIcon, emptyAction,
-  toolbarActions, searchPlaceholder = "Search…", reloadKey = 0,
+  toolbarActions, searchPlaceholder = "Search…", reloadKey = 0, onQueryChange,
 }: {
   resource: string;
   columns: Column<T>[];
@@ -29,6 +29,7 @@ export function DataTable<T extends Record<string, any>>({
   toolbarActions?: React.ReactNode;
   searchPlaceholder?: string;
   reloadKey?: number;
+  onQueryChange?: (q: string) => void;
 }) {
   const [qInput, setQInput] = React.useState("");
   const [q, setQ] = React.useState("");
@@ -43,10 +44,28 @@ export function DataTable<T extends Record<string, any>>({
     return () => clearTimeout(t);
   }, [qInput]);
 
+  React.useEffect(() => {
+    onQueryChange?.(q);
+  }, [q, onQueryChange]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [resource]);
+
   const url = React.useMemo(() => {
-    let u = `${resource}?page=${page}&per_page=${perPage}&q=${encodeURIComponent(q)}`;
-    if (sort) u += `&sort=${encodeURIComponent(sort.key)}&order=${sort.order}`;
-    return u;
+    const qi = resource.indexOf("?");
+    const path = qi >= 0 ? resource.slice(0, qi) : resource;
+    const existing = qi >= 0 ? resource.slice(qi + 1) : "";
+    const params = new URLSearchParams(existing);
+    params.set("page", String(page));
+    params.set("per_page", String(perPage));
+    params.set("q", q);
+    if (sort) {
+      params.set("sort", sort.key);
+      params.set("order", sort.order);
+    }
+    const qs = params.toString();
+    return qs ? `${path}?${qs}` : path;
   }, [resource, page, perPage, q, sort]);
 
   React.useEffect(() => {
@@ -67,8 +86,10 @@ export function DataTable<T extends Record<string, any>>({
     return () => { alive = false; };
   }, [url, reloadKey]);
 
-  const cycleSort = (key: string) =>
+  const cycleSort = (key: string) => {
+    setPage(1);
     setSort((s) => (s?.key !== key ? { key, order: "asc" } : s.order === "asc" ? { key, order: "desc" } : null));
+  };
 
   const pages = Math.max(1, Math.ceil(total / perPage));
   const cellText = (row: T, c: Column<T>) => (c.cell ? c.cell(row) : String(row[c.key] ?? "—"));

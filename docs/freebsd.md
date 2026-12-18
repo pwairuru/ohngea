@@ -60,7 +60,7 @@ cp /usr/local/etc/ohngea/ohngea.env.sample /usr/local/etc/ohngea/ohngea.env
 # Keep FS_ESL_PASSWORD=ClueCon: stock event_socket answers ClueCon.
 vi /usr/local/etc/ohngea/ohngea.env
 chmod 640 /usr/local/etc/ohngea/ohngea.env
-chown ohngea:ohngea /usr/local/etc/ohngea/ohngea.env
+chown root:ohngea /usr/local/etc/ohngea/ohngea.env
 # DATABASE_URL ruling: postgresql:// scheme only — never postgresql+asyncpg://.
 # e.g. DATABASE_URL=postgresql://ohngea:${POSTGRES_PASSWORD}@localhost:5432/ohngea
 

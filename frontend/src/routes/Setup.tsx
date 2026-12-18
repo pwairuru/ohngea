@@ -8,7 +8,7 @@ import { Label } from "../components/ui/label";
 
 export function Setup() {
   const nav = useNavigate();
-  const [form, setForm] = React.useState({ domain_name: "", admin_username: "admin", admin_password: "admin" });
+  const [form, setForm] = React.useState({ domain_name: "", admin_username: "admin", admin_password: "" });
   const [error, setError] = React.useState("");
   const [info, setInfo] = React.useState("");
   const [checking, setChecking] = React.useState(true);
@@ -71,8 +71,8 @@ export function Setup() {
               <Input value={form.admin_username} onChange={(e) => setForm({ ...form, admin_username: e.target.value })} />
             </div>
             <div>
-              <Label>Admin password</Label>
-              <Input type="password" value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} />
+              <Label>Admin password *</Label>
+              <Input type="password" value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} placeholder="min 12 characters" required minLength={12} autoComplete="new-password" />
             </div>
             {error && <div className="rounded border bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
             {info && <div className="rounded border bg-green-50 p-3 text-sm text-green-800">{info}</div>}

@@ -1,0 +1,25 @@
+# Frontend overlay for the self-contained live stack.
+#
+# Usage (from repo root):
+#   docker compose -f rust/live-compose.yml -f rust/docker-compose.frontend.yml \
+#     up -d --build db rust-api freeswitch frontend
+#
+# What this adds:
+# - `frontend` (React SPA, `frontend/Dockerfile` -> nginx): serves the vite
+#   build on ${FRONTEND_PORT:-8060} and proxies /api /auth /health
+#   /provision /docs to http://api:8000 (rust-api's `api` network alias in
+#   the base file), so the SPA needs no env retargeting.
+# - Path convention mirrors rust/live-compose.yml (context .., root-relative
+#   dockerfile) — keep this file second on the -f list.
+
+services:
+  frontend:
+    build:
+      # Narrow context: the frontend Dockerfile only needs frontend/.
+      # (Root context would ship rust/target, ~100G+, and fill the disk.)
+      context: ../frontend
+    ports:
+      - "${FRONTEND_PORT:-8060}:80"
+    depends_on:
+      rust-api:
+        condition: service_started

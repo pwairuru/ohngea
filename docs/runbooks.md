@@ -11,6 +11,7 @@ paths, endpoints, and env vars verified in-tree on 2026-12-12.
 | Live compose shape: `db` (postgres:18-alpine, `live-b-pgdata` at `/var/lib/postgresql`), `rust-api` (alias `api`), `freeswitch` (safarov image pinned), `sipp` | `rust/live-compose.yml:51-156` |
 | FS image digest pin | `rust/live-compose.yml:119` (`safarov/freeswitch:latest@sha256:b31c…ffc6`) |
 | `RUST_API_PORT` → host port; container keeps `:8000` for FS xml_curl/CDR | `rust/live-compose.yml:26,81-84` |
+| Edge blocks `/api/internal/` externally: container nginx returns 403; FreeBSD vhost allows only `127.0.0.1` to `/api/internal/freeswitch/` and 403s other internal paths | `frontend/nginx.conf`, `freebsd/port/www/ohngea/files/ohngea.conf` |
 | `LAN_IP` → FS container env (default `192.168.100.82`) | `rust/live-compose.yml:122` |
 | `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD` required, no default | `rust/live-compose.yml:102-106` |
 | `FS_XML_USER` (default `freeswitch`) / `FS_XML_PASSWORD` (required) must match xml_curl `gateway-credentials` | `rust/live-compose.yml:107-110` |
@@ -20,8 +21,8 @@ paths, endpoints, and env vars verified in-tree on 2026-12-12.
 | Compose xml_curl: `gateway-url http://api:8000/api/internal/freeswitch/xml`, creds `freeswitch:ClueCon` | `docker/freeswitch/conf/autoload_configs/xml_curl.conf.xml:3-5` |
 | FreeBSD xml_curl sample: `gateway-url http://127.0.0.1:8000/…` (same box, no `api` DNS) | `freebsd/port/www/ohngea/files/xml_curl.conf.xml.sample:5` |
 | FreeBSD rc script: `ohngea_enable`, `PORT`, binds `0.0.0.0:${PORT}`, migrates on boot | `freebsd/port/www/ohngea/files/ohngea.in:14-33` |
-| First-boot: rotates `JWT_SECRET`/`FS_ESL_PASSWORD`/`FS_XML_PASSWORD` placeholders, migrates old env files (`POSTGRES_PASSWORD` inject/adopt) | `freebsd/port/www/ohngea/files/ohngea-init.in:53-104` |
-| First-boot: polls `GET /health`, bootstraps admin (`201`/`409` ok), writes `/var/db/ohngea/url.txt` + `.init_done` sentinel | `freebsd/port/www/ohngea/files/ohngea-init.in:128-151,222-231` |
+| First-boot: rotates `JWT_SECRET`/`FS_ESL_PASSWORD`/`FS_XML_PASSWORD` placeholders, migrates old env files (`POSTGRES_PASSWORD` inject/adopt) | `freebsd/port/www/ohngea/files/ohngea_init.in:53-104` |
+| First-boot: polls `GET /health`, bootstraps admin (`201`/`409` ok), writes `/var/db/ohngea/url.txt` + `.init_done` sentinel | `freebsd/port/www/ohngea/files/ohngea_init.in:128-151,222-231` |
 | `ohngea-setup check`: service status + `GET /health` + `GET /api/v1/health` | `freebsd/port/www/ohngea/files/ohngea-setup:42-49` |
 | `ohngea-url`: prints `url.txt`, per-service status, `GET /health` | `freebsd/port/www/ohngea/files/ohngea-url:1-44` |
 | Backup endpoints: `GET /api/v1/backups`, `POST /api/v1/backups/db`, `POST /api/v1/backups/config`, `POST /api/v1/backups/restore`, `GET /api/v1/backups/{name}/download` (streamed 64 KiB chunks), `DELETE /api/v1/backups/{name}` | `rust/crates/pbx-api/src/backup.rs:1040-1062` |
@@ -295,5 +296,5 @@ curl -s -X POST $API/api/v1/backups/restore \
 loss — do NOT `POST /backups/restore` on a marker and call it recovered
 (the endpoint 422s and changes nothing). Rebuild empty via
 Option A §rebuild-sequence (Migrator recreates the schema; re-bootstrap the
-admin via `ohngea-init` / `POST /api/v1/domains/bootstrap`) and re-enter
+admin via `ohngea_init` / `POST /api/v1/domains/bootstrap`) and re-enter
 tenant data from provider CDR exports + phone configs.

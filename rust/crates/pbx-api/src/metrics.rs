@@ -119,7 +119,13 @@ fn failure_windows() -> (
 /// credentials or throttle state exposed). Global per-replica view, not
 /// per-tenant — operators who need it gated can add a `deny_if_missing`
 /// perm arm without changing the shape.
-async fn auth_failures(Extension(_claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+async fn auth_failures(Extension(claims): Extension<pbx_core::auth::Claims>) -> impl IntoResponse {
+    if let Some((s, j)) = crate::tenant::deny_if_missing_any(
+        &claims,
+        &["system_view_info", "log_view", "operator_panel_view"],
+    ) {
+        return (s, j).into_response();
+    }
     let (n5m, n1h, by_user, by_ip) = failure_windows();
     (
         StatusCode::OK,
@@ -150,13 +156,32 @@ pub fn auth_failures_router() -> Router {
 /// per-probe cost is bounded by the ESL TCP timeouts (~1s connect +
 /// ~2.5s read per probe, see pbx-fs `esl`).
 async fn metrics_text() -> impl IntoResponse {
-    let fs = crate::fs_status_probe();
+    // Blocking ESL TCP probes must not stall a Tokio worker thread; bound
+    // them with a short timeout so a scrape still answers 200 honestly.
+    let fs = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::task::spawn_blocking(crate::fs_status_probe),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_else(|| serde_json::json!({"connected": false, "error": "ESL probe timeout"}));
     let fs_connected = fs
         .get("connected")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let (regs, _) = crate::remaining::live_union_registration_count().await;
-    let (channels, _) = crate::remaining::live_union_channel_count().await;
+    let (regs, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::remaining::live_union_registration_count(),
+    )
+    .await
+    .unwrap_or((pbx_fs::esl::mock_registrations().len(), false));
+    let (channels, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::remaining::live_union_channel_count(),
+    )
+    .await
+    .unwrap_or((pbx_fs::esl::mock_channels().len(), false));
 
     // Global (cross-tenant) CDR snapshot behind `app.domain_all` so FORCE
     // RLS on postgres does not silently zero the metric.

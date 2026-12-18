@@ -6,7 +6,9 @@
 //! Tenant-guarded (domain_id = routing_db::domain); list envelope {data,total}.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
 
 // ---- models ----
 use pbx_db::entities::users;
@@ -228,21 +230,30 @@ async fn create_user(
 
 async fn list_users(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<crate::PageQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "user_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = pq.normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::tenant_domain(db, &claims).await;
-    let show_all = crate::tenant::wants_all(&claims, pq.show.as_deref(), "user_all");
+    let show_all = lq.wants_all(&claims, "user_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(_) => {
             return (
-                crate::paged_headers("/api/v1/users", page, per_page, 0),
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/users",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
                 Json(crate::paged_body(
                     Vec::<serde_json::Value>::new(),
                     0,
@@ -260,15 +271,85 @@ async fn list_users(
     if !show_all {
         sel = sel.filter(users::Column::DomainId.eq(domain));
     }
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                users::Column::Username,
+                users::Column::Email,
+                users::Column::UserEmail,
+                users::Column::UserStatus,
+                users::Column::UserType,
+                users::Column::ContactNameGiven,
+                users::Column::ContactNameFamily,
+                users::Column::ContactOrganization,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = sea_orm::Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "username" => Some(ci_equals(users::Column::Username, value)),
+            "email" => Some(ci_equals(users::Column::Email, value)),
+            "user_email" => Some(ci_equals(users::Column::UserEmail, value)),
+            "user_status" | "status" => Some(ci_equals(users::Column::UserStatus, value)),
+            "user_type" | "type" => Some(ci_equals(users::Column::UserType, value)),
+            "contact_name_given" => Some(ci_equals(users::Column::ContactNameGiven, value)),
+            "contact_name_family" => Some(ci_equals(users::Column::ContactNameFamily, value)),
+            "contact_organization" | "organization" => {
+                Some(ci_equals(users::Column::ContactOrganization, value))
+            }
+            "enabled" | "user_enabled" => parse_bool(value).map(|v| users::Column::Enabled.eq(v)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| users::Column::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("username");
+    sel = match sort_key {
+        "email" => sel.order_by(users::Column::Email, order.clone()),
+        "user_email" => sel.order_by(users::Column::UserEmail, order.clone()),
+        "enabled" | "user_enabled" => sel.order_by(users::Column::Enabled, order.clone()),
+        "user_status" | "status" => sel.order_by(users::Column::UserStatus, order.clone()),
+        "user_type" | "type" => sel.order_by(users::Column::UserType, order.clone()),
+        "contact_name_given" => sel.order_by(users::Column::ContactNameGiven, order.clone()),
+        "contact_name_family" => sel.order_by(users::Column::ContactNameFamily, order.clone()),
+        "contact_organization" | "organization" => {
+            sel.order_by(users::Column::ContactOrganization, order.clone())
+        }
+        "created_at" => sel.order_by(users::Column::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(users::Column::UpdatedAt, order.clone()),
+        "user_uuid" => sel.order_by(users::Column::UserUuid, order.clone()),
+        _ => sel.order_by(users::Column::Username, order.clone()),
+    };
+    if sort_key != "user_uuid" {
+        sel = sel.order_by(users::Column::UserUuid, order.clone());
+    }
     let paginator = sel.paginate(&txn, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser_user).collect();
     (
-        crate::paged_headers("/api/v1/users", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/users",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()
@@ -472,10 +553,88 @@ async fn delete_user(
     }
 }
 
+// ---- password policy config (Users.tsx policy UI parity) ----
+fn parse_policy_bool(raw: &str, fallback: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+async fn policy_setting(
+    db: &sea_orm::DatabaseConnection,
+    domain: uuid::Uuid,
+    subcategory: &str,
+    expected_name: &str,
+) -> Option<String> {
+    if let Some(v) = pbx_db::seeds::resolve_setting(db, domain, "users", subcategory, expected_name)
+        .await
+        .ok()
+        .flatten()
+    {
+        return Some(v);
+    }
+    // Tolerate rows keyed by a non-standard name (match category+subcategory).
+    if let Ok(Some(row)) = pbx_db::entities::domain_settings::Entity::find()
+        .filter(pbx_db::entities::domain_settings::Column::DomainId.eq(domain))
+        .filter(pbx_db::entities::domain_settings::Column::Category.eq("users"))
+        .filter(pbx_db::entities::domain_settings::Column::Subcategory.eq(subcategory))
+        .one(db)
+        .await
+    {
+        return Some(row.value);
+    }
+    if let Ok(Some(row)) = pbx_db::entities::default_settings::Entity::find()
+        .filter(pbx_db::entities::default_settings::Column::DefaultSettingCategory.eq("users"))
+        .filter(
+            pbx_db::entities::default_settings::Column::DefaultSettingSubcategory.eq(subcategory),
+        )
+        .one(db)
+        .await
+    {
+        return row.default_setting_value;
+    }
+    None
+}
+
+async fn password_config(
+    Extension(claims): Extension<pbx_core::auth::Claims>,
+) -> impl IntoResponse {
+    // Auth-only (require_tenant already 401s anonymous callers); no perm gate.
+    let db = crate::routing_db::conn().await;
+    let domain = crate::routing_db::tenant_domain(db, &claims).await;
+    let len_raw = policy_setting(db, domain, "password_length", "numeric").await;
+    let num_raw = policy_setting(db, domain, "password_number", "boolean").await;
+    let lower_raw = policy_setting(db, domain, "password_lowercase", "boolean").await;
+    let upper_raw = policy_setting(db, domain, "password_uppercase", "boolean").await;
+    let special_raw = policy_setting(db, domain, "password_special", "boolean").await;
+    let min_length: u32 = len_raw
+        .as_deref()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(12);
+    Json(serde_json::json!({
+        "min_length": min_length,
+        "require_number": num_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_upper": upper_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_lower": lower_raw.as_deref().map(|v| parse_policy_bool(v, true)).unwrap_or(true),
+        "require_special": special_raw.as_deref().map(|v| parse_policy_bool(v, false)).unwrap_or(false),
+    }))
+    .into_response()
+}
+
 pub fn users_router() -> Router {
     Router::new()
         .route("/api/v1/users", post(create_user).get(list_users))
         .route("/api/v1/users/", post(create_user).get(list_users))
+        .route(
+            "/api/v1/users/password-config",
+            axum::routing::get(password_config),
+        )
+        .route(
+            "/api/v1/users/password-config/",
+            axum::routing::get(password_config),
+        )
         .route("/api/v1/users/bulk", post(bulk_users))
         .route("/api/v1/users/import", post(import_users))
         .route(
@@ -672,61 +831,15 @@ async fn import_users(
                 .get("email")
                 .and_then(|e| e.as_str())
                 .map(|s| s.to_owned());
-            let pw = row
+            let provided_pw = row
                 .get("password")
                 .and_then(|p| p.as_str())
-                .unwrap_or("Stub123!xxxx");
-            let id = uuid::Uuid::now_v7();
-            let now = crate::routing_db::now();
-            let am = users::ActiveModel {
-                user_uuid: Set(id),
-                domain_id: Set(domain),
-                username: Set(username.clone()),
-                email: Set(email.clone()),
-                user_email: Set(email.clone()),
-                password_hash: Set(pbx_core::auth::hash_password(pw)),
-                enabled: Set(true),
-                user_enabled: Set(Some(true)),
-                user_status: Set(None),
-                user_time_zone: Set(None),
-                user_language: Set(None),
-                user_type: Set(Some("default".to_owned())),
-                api_key: Set(None),
-                contact_uuid: Set(None),
-                contact_name_given: Set(None),
-                contact_name_family: Set(None),
-                contact_organization: Set(None),
-                user_totp_secret: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            match am.insert(db).await {
-                Ok(_) => {
-                    imported += 1;
-                    created.push(serde_json::json!({"user_uuid": id, "username": username}));
-                }
-                Err(e) => errors.push(serde_json::json!({"row": i + 1, "error": format!("{e}")})),
-            }
-        }
-    } else if let Some(csv) = payload.get("csv").and_then(|c| c.as_str()) {
-        for (i, line) in csv.lines().enumerate() {
-            if i == 0 || line.trim().is_empty() {
-                continue; // header
-            }
-            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-            let username = parts.first().unwrap_or(&"").to_string();
-            if username.is_empty() {
-                errors.push(serde_json::json!({"row": i, "error": "username required"}));
-                continue;
-            }
-            let email = parts
-                .get(1)
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty());
-            let pw = parts
-                .get(2)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "Stub123!xxxx".to_string());
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            let pw = provided_pw
+                .clone()
+                .unwrap_or_else(|| format!("Pbx1!{}!", pbx_core::mfa::generate_secret()));
             let id = uuid::Uuid::now_v7();
             let now = crate::routing_db::now();
             let am = users::ActiveModel {
@@ -754,7 +867,70 @@ async fn import_users(
             match am.insert(db).await {
                 Ok(_) => {
                     imported += 1;
-                    created.push(serde_json::json!({"user_uuid": id, "username": username}));
+                    let mut item = serde_json::json!({"user_uuid": id, "username": username});
+                    if provided_pw.is_none() {
+                        item["temporary_password"] = serde_json::json!(pw);
+                    }
+                    created.push(item);
+                }
+                Err(e) => errors.push(serde_json::json!({"row": i + 1, "error": format!("{e}")})),
+            }
+        }
+    } else if let Some(csv) = payload.get("csv").and_then(|c| c.as_str()) {
+        for (i, line) in csv.lines().enumerate() {
+            if i == 0 || line.trim().is_empty() {
+                continue; // header
+            }
+            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            let username = parts.first().unwrap_or(&"").to_string();
+            if username.is_empty() {
+                errors.push(serde_json::json!({"row": i, "error": "username required"}));
+                continue;
+            }
+            let email = parts
+                .get(1)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let provided_pw = parts
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let pw = provided_pw
+                .clone()
+                .unwrap_or_else(|| format!("Pbx1!{}!", pbx_core::mfa::generate_secret()));
+            let id = uuid::Uuid::now_v7();
+            let now = crate::routing_db::now();
+            let am = users::ActiveModel {
+                user_uuid: Set(id),
+                domain_id: Set(domain),
+                username: Set(username.clone()),
+                email: Set(email.clone()),
+                user_email: Set(email.clone()),
+                password_hash: Set(pbx_core::auth::hash_password(&pw)),
+                enabled: Set(true),
+                user_enabled: Set(Some(true)),
+                user_status: Set(None),
+                user_time_zone: Set(None),
+                user_language: Set(None),
+                user_type: Set(Some("default".to_owned())),
+                api_key: Set(None),
+                contact_uuid: Set(None),
+                contact_name_given: Set(None),
+                contact_name_family: Set(None),
+                contact_organization: Set(None),
+                user_totp_secret: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            match am.insert(db).await {
+                Ok(_) => {
+                    imported += 1;
+                    let mut item = serde_json::json!({"user_uuid": id, "username": username});
+                    if provided_pw.is_none() {
+                        item["temporary_password"] = serde_json::json!(pw);
+                    }
+                    created.push(item);
                 }
                 Err(e) => errors.push(serde_json::json!({"row": i, "error": format!("{e}")})),
             }

@@ -257,7 +257,12 @@ async fn voicemail_own_mailboxes_without_domain_perm() {
             serde_json::json!({"voicemail_id": box_id, "voicemail_password": "1234"}),
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED, "{who} mailbox");
+        // Extension create already upserts its linked mailbox (PHP parity),
+        // so 8301 may already exist; creating it again is a 409 duplicate.
+        assert!(
+            s == StatusCode::CREATED || s == StatusCode::CONFLICT,
+            "{who} mailbox: {s}"
+        );
     }
 
     let (s, v) = req("GET", "/api/v1/voicemails", Some(&b), serde_json::json!({})).await;

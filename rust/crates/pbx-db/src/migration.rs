@@ -480,6 +480,30 @@ const DDL_TABLES: &[&str] = &[
     )",
     "ALTER TABLE devices ALTER COLUMN domain_id DROP NOT NULL", // shared/global rows (PHP devices parity),
     "CREATE INDEX IF NOT EXISTS ix_devices_domain ON devices (domain_id)",
+    // Entity/migration drift repair: entity carries the full PHP
+    // devices/models.py column set (see DDL_DEVICES in lib.rs); the CREATE
+    // above predates it. IF NOT EXISTS keeps this idempotent on boot.
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_profile_uuid UUID",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_address VARCHAR(32)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_label VARCHAR(128)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_vendor VARCHAR(32)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_model VARCHAR(64)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_firmware_version VARCHAR(64)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_template VARCHAR(128)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_location VARCHAR(128)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_serial_number VARCHAR(128)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_description VARCHAR(512)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_username VARCHAR(64)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_password VARCHAR(64)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_provisioned_date TIMESTAMPTZ",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_provisioned_ip VARCHAR(64)",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_provisioned_method VARCHAR(32)",
+    // The internal Sofia profile must hunt the `default` dialplan context
+    // (the only context the API renders tenant routes into). Seeds leave
+    // this NULL (render falls back to the profile name), which serves a
+    // context no dialplan document contains -> every call 404s
+    // NO_ROUTE_DESTINATION. Idempotent: only fills in the unset value.
+    "UPDATE sip_profiles SET context = 'default' WHERE name = 'internal' AND (context IS NULL OR context = '')",
     "CREATE TABLE IF NOT EXISTS device_lines (
       device_line_uuid UUID PRIMARY KEY,
       domain_id UUID NOT NULL REFERENCES domains (domain_id) ON DELETE CASCADE,
@@ -499,6 +523,15 @@ const DDL_TABLES: &[&str] = &[
       created_at TIMESTAMPTZ NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS ix_device_lines_device ON device_lines (device_uuid)",
+    // Entity/migration drift repair (same class as the devices repair):
+    // the entity carries server/outbound-proxy primary+secondary columns
+    // (PHP parity, present in the sqlite DDL) that the Postgres CREATE
+    // lacked, so device reads with line joins failed on the missing
+    // columns. IF NOT EXISTS keeps this idempotent on boot.
+    "ALTER TABLE device_lines ADD COLUMN IF NOT EXISTS server_address_primary VARCHAR(128)",
+    "ALTER TABLE device_lines ADD COLUMN IF NOT EXISTS server_address_secondary VARCHAR(128)",
+    "ALTER TABLE device_lines ADD COLUMN IF NOT EXISTS outbound_proxy_primary VARCHAR(128)",
+    "ALTER TABLE device_lines ADD COLUMN IF NOT EXISTS outbound_proxy_secondary VARCHAR(128)",
     "CREATE TABLE IF NOT EXISTS device_settings (
       device_setting_uuid UUID PRIMARY KEY,
       domain_id UUID NOT NULL REFERENCES domains (domain_id) ON DELETE CASCADE,

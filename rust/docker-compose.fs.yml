@@ -19,11 +19,13 @@
 #
 # Ports (host): NO 8000 collision with base `api:8000`.
 # - base `api` maps `${API_PORT:-8010}:8000`; `rust-api` maps
-#   `${RUST_API_PORT:-8001}:8000`.
-# - FreeSWITCH ESL maps `8022:8021` (host 8022, e2e convention): in-container
-#   ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT`), host runners point at
-#   `127.0.0.1:8022` (`FS_ESL_PORT=8022 cargo test ... -- --ignored`).
-# - SIP/RTP mirror `docker-compose.e2e.yml` (`5060/udp`, `16384-16386/udp`).
+#   `127.0.0.1:${RUST_API_PORT:-8001}:8000` (loopback-only host exposure).
+# - FreeSWITCH ESL maps `127.0.0.1:8022:8021` (host 8022, loopback-only, e2e
+#   convention): in-container ESL is `freeswitch:8021` (`FS_ESL_HOST/PORT`),
+#   host runners point at `127.0.0.1:8022` (`FS_ESL_PORT=8022 cargo test ...
+#   -- --ignored`).
+# - SIP/RTP stay on the LAN (`5060/udp`, `16384-16386/udp`); WSS
+#   `5066`/`7443` remain published for WebPhone/remote endpoints.
 #
 # Env (12-factor; see root `.env.example` for local defaults):
 # - `FS_ESL_HOST=freeswitch`, `FS_ESL_PORT=8021`, `FS_ESL_PASSWORD` (required,
@@ -51,6 +53,8 @@ services:
     # docker-compose.e2e.yml.
     image: safarov/freeswitch:latest@sha256:b31c743f4c911a19687c61e3214968f2a24f93f9d3d667cc26284192e158ffc6
     command: ["freeswitch", "-nonat", "-nf"]
+    security_opt:
+      - no-new-privileges:true
     environment:
       LAN_IP: ${LAN_IP:-192.168.100.82}
     volumes:
@@ -62,7 +66,8 @@ services:
       - "5060:5060/udp"
       - "5066:5066"
       - "7443:7443"
-      - "8022:8021"
+      # ESL loopback-only; containers talk freeswitch:8021 internally.
+      - "127.0.0.1:8022:8021"
       - "16384-16386:16384-16386/udp"
     depends_on:
       rust-api:
@@ -82,11 +87,13 @@ services:
           # reaches this service with no retargeting. Run `rust-api`
           # INSTEAD of base `api` (both aliasing `api` splits traffic).
           - api
+    security_opt:
+      - no-new-privileges:true
     ports:
       # Host port follows $RUST_API_PORT (default 8001): base `api` already
       # maps ${API_PORT:-8010}:8000, so 8001 avoids any host collision while
-      # the container keeps serving :8000 for FS xml_curl/CDR.
-      - "${RUST_API_PORT:-8001}:8000"
+      # the container keeps serving :8000 for FS xml_curl/CDR. Loopback-only.
+      - "127.0.0.1:${RUST_API_PORT:-8001}:8000"
     environment:
       # RULING: sqlx scheme — postgresql:// (NOT postgresql+asyncpg://, which
       # is a Python/SQLAlchemy scheme). pbx-api still normalizes legacy

@@ -13,7 +13,7 @@
 <configuration name="xml_curl.conf" description="cURL XML Gateway">
   <bindings>
     <binding name="ohngea">
-      <param name="gateway-url" value="http://api:8000/api/internal/freeswitch/xml" bindings="directory|dialplan|configuration"/>
+      <param name="gateway-url" value="http://api:8000/api/internal/freeswitch/xml" bindings="directory|dialplan|configuration|languages"/>
       <param name="gateway-credentials" value="freeswitch:__FS_XML_PASSWORD__"/>
       <param name="auth-scheme" value="basic"/>
       <param name="disable-100-continue" value="true"/>

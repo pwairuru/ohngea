@@ -255,8 +255,9 @@ fn bearer_or_cookie_token(headers: &HeaderMap) -> Option<String> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            let token = token.trim();
+        // Scheme is case-insensitive per RFC 7235; accept `bearer`/`Bearer`.
+        if auth.len() > 7 && auth.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+            let token = auth[7..].trim();
             if !token.is_empty() {
                 return Some(token.to_string());
             }
@@ -313,6 +314,7 @@ pub async fn plugin_gate(req: Request<Body>, next: Next) -> Response {
     };
     let tenant = bearer_or_cookie_token(req.headers())
         .and_then(|t| pbx_core::auth::decode_test_token(&t).ok())
+        .filter(|claims| !pbx_core::auth::is_mfa_pending(claims))
         .map(|claims| crate::routing_db::domain(&claims));
     let Some(tenant) = tenant else {
         return next.run(req).await;
@@ -458,15 +460,44 @@ async fn ensure_domain(db: &sea_orm::DatabaseConnection, id: uuid::Uuid) {
     let _ = domains::Entity::insert(am).exec(db).await;
 }
 
+/// Permission + tenant-ownership gate for domain plugin/app routes. Caller
+/// must hold an admin-ish domain permission (superadmin/`*` bypass via
+/// `has_permission`) and may only target their own domain unless they have
+/// `domain_all` (superadmin/`*` included).
+fn deny_plugin_domain_access(
+    claims: &pbx_core::auth::Claims,
+    domain_id: uuid::Uuid,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    if let Some(deny) = crate::tenant::deny_if_missing_any(
+        claims,
+        &["domain_edit", "domain_plugin_edit", "app_edit"],
+    ) {
+        return Some(deny);
+    }
+    if domain_id != crate::routing_db::domain(claims)
+        && !crate::tenant::has_permission(claims, "domain_all")
+    {
+        tracing::warn!(domain_id = %domain_id, "plugin domain access denied: foreign tenant");
+        return Some((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"detail": "domain access denied"})),
+        ));
+    }
+    None
+}
+
 /// `PUT /api/v1/domains/{id}/plugins/{name}` — tenant toggle (Python parity:
 /// query `?enabled=` default true; also accepts JSON `{"enabled": bool}`).
 #[tracing::instrument(skip(query, body), fields(domain_id = %domain_id, plugin_name = %plugin_name))]
 async fn toggle_plugin(
-    Extension(_claims): Extension<pbx_core::auth::Claims>,
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     Path((domain_id, plugin_name)): Path<(uuid::Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = deny_plugin_domain_access(&claims, domain_id) {
+        return (s, j).into_response();
+    }
     let enabled = body
         .as_ref()
         .and_then(|b| b.get("enabled"))
@@ -474,7 +505,20 @@ async fn toggle_plugin(
         .or_else(|| query.get("enabled").map(|s| s == "true" || s == "1"))
         .unwrap_or(true);
     let db = crate::routing_db::conn().await;
-    ensure_domain(db, domain_id).await;
+    if domain_id == crate::routing_db::domain(&claims) {
+        ensure_domain(db, domain_id).await;
+    } else if pbx_db::entities::domains::Entity::find_by_id(domain_id)
+        .one(db)
+        .await
+        .unwrap_or(None)
+        .is_none()
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     use pbx_db::entities::domain_plugins;
     let existing = domain_plugins::Entity::find()
         .filter(domain_plugins::Column::DomainId.eq(domain_id))
@@ -507,13 +551,17 @@ async fn toggle_plugin(
         StatusCode::OK,
         Json(serde_json::json!({"plugin_name": plugin_name, "enabled": enabled})),
     )
+        .into_response()
 }
 
 /// `GET /api/v1/domains/{id}/plugins` — list tenant toggles.
 async fn list_domain_plugins(
-    Extension(_claims): Extension<pbx_core::auth::Claims>,
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     Path(domain_id): Path<uuid::Uuid>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = deny_plugin_domain_access(&claims, domain_id) {
+        return (s, j).into_response();
+    }
     let db = crate::routing_db::conn().await;
     use pbx_db::entities::domain_plugins;
     let rows = domain_plugins::Entity::find()
@@ -525,17 +573,20 @@ async fn list_domain_plugins(
         .iter()
         .map(|r| serde_json::json!({"plugin_name": r.plugin_name, "enabled": r.enabled}))
         .collect();
-    Json(data)
+    Json(data).into_response()
 }
 
 /// `PUT /api/v1/domains/{id}/apps/{name}` — app toggle (`DomainApp` parity).
 #[tracing::instrument(skip(query, body), fields(domain_id = %domain_id, app_name = %app_name))]
 async fn toggle_app(
-    Extension(_claims): Extension<pbx_core::auth::Claims>,
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     Path((domain_id, app_name)): Path<(uuid::Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = deny_plugin_domain_access(&claims, domain_id) {
+        return (s, j).into_response();
+    }
     let enabled = body
         .as_ref()
         .and_then(|b| b.get("enabled"))
@@ -543,7 +594,20 @@ async fn toggle_app(
         .or_else(|| query.get("enabled").map(|s| s == "true" || s == "1"))
         .unwrap_or(true);
     let db = crate::routing_db::conn().await;
-    ensure_domain(db, domain_id).await;
+    if domain_id == crate::routing_db::domain(&claims) {
+        ensure_domain(db, domain_id).await;
+    } else if pbx_db::entities::domains::Entity::find_by_id(domain_id)
+        .one(db)
+        .await
+        .unwrap_or(None)
+        .is_none()
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     use pbx_db::entities::domain_apps;
     let existing = domain_apps::Entity::find()
         .filter(domain_apps::Column::DomainId.eq(domain_id))
@@ -576,13 +640,17 @@ async fn toggle_app(
         StatusCode::OK,
         Json(serde_json::json!({"app_name": app_name, "enabled": enabled})),
     )
+        .into_response()
 }
 
 /// `GET /api/v1/domains/{id}/apps` — list tenant app toggles.
 async fn list_domain_apps(
-    Extension(_claims): Extension<pbx_core::auth::Claims>,
+    Extension(claims): Extension<pbx_core::auth::Claims>,
     Path(domain_id): Path<uuid::Uuid>,
 ) -> impl IntoResponse {
+    if let Some((s, j)) = deny_plugin_domain_access(&claims, domain_id) {
+        return (s, j).into_response();
+    }
     let db = crate::routing_db::conn().await;
     use pbx_db::entities::domain_apps;
     let rows = domain_apps::Entity::find()
@@ -594,7 +662,7 @@ async fn list_domain_apps(
         .iter()
         .map(|r| serde_json::json!({"app_name": r.app_name, "enabled": r.enabled}))
         .collect();
-    Json(data)
+    Json(data).into_response()
 }
 
 // ---- routers ----

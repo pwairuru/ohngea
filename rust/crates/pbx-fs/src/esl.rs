@@ -313,6 +313,29 @@ impl EsClient for MockEsClient {
     }
 }
 
+/// Returns `true` only for a non-empty command that is safe to send as a
+/// single FreeSWITCH ESL `api <command>` line.
+///
+/// ESL frames commands by newline (`api <command>\n\n`). Any CR, LF, NUL, or
+/// other ASCII control byte (`< 0x20` or `0x7f`) inside a command can break
+/// out of that framing and inject a second ESL command. This is the central
+/// guard applied by [`RealEs::try_api`] (and therefore every real ESL write
+/// path: `api`, `bgapi`, `reloadxml`, `sofia_rescan`, `originate`, `kill`).
+#[must_use]
+pub fn is_safe_esl_command(s: &str) -> bool {
+    if s.trim().is_empty() {
+        return false;
+    }
+    !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// The ESL auth line is also newline-framed (`auth <password>\n\n`); reject
+/// secrets containing control characters rather than writing a broken or
+/// injectable auth frame.
+fn is_safe_esl_password(password: &str) -> bool {
+    !password.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Real TCP ESL client (host 127.0.0.1, port 8021).
 /// Connect failures fall back to the mock (graceful degradation).
 /// Auth never uses a default password: `from_env` fails closed (empty
@@ -490,7 +513,22 @@ fn find_header_end(haystack: &[u8]) -> Option<usize> {
 
 impl RealEs {
     /// Best-effort raw `api` over TCP; `None` when FS is down.
+    ///
+    /// Security: returns `None` before opening any socket when `command` is
+    /// empty or contains ASCII control characters (see
+    /// [`is_safe_esl_command`]), or when the configured ESL password could
+    /// break the newline-framed `auth` line. This blocks command injection
+    /// through caller-supplied originate legs, domains, UUIDs, profiles, and
+    /// other interpolated values.
     pub fn try_api(&self, command: &str) -> Option<String> {
+        if !is_safe_esl_command(command) {
+            eprintln!("WARN: refusing unsafe ESL command");
+            return None;
+        }
+        if !is_safe_esl_password(&self.password) {
+            eprintln!("WARN: refusing ESL auth: password contains control characters");
+            return None;
+        }
         use std::io::Write;
         use std::net::TcpStream;
         use std::time::Duration;
@@ -526,6 +564,11 @@ impl RealEs {
     /// falls back to the mock transport with domain-qualified legs.
     pub fn originate_with_domain(&self, from: &str, to: &str, domain: Option<&str>) -> String {
         let cmd = originate_command(from, to, domain);
+        // Never fall back to the mock transport for an unsafe command: that
+        // would fabricate a call id for a request the real switch rejected.
+        if !is_safe_esl_command(&cmd) {
+            return "-ERR unsafe ESL command".to_owned();
+        }
         if let Some(resp) = self.try_api(&cmd) {
             if resp.contains("+OK") {
                 if let Some(uuid) = parse_originate_uuid(&resp) {
@@ -564,6 +607,11 @@ pub fn live_channels(esl: &RealEs) -> Option<Vec<MockChannel>> {
 
 impl EsClient for RealEs {
     fn api(&self, command: &str) -> String {
+        // Reject unsafe commands explicitly; never pretend a mock fallback
+        // succeeded for a command the real guard refused to send.
+        if !is_safe_esl_command(command) {
+            return "-ERR unsafe ESL command".to_owned();
+        }
         // Graceful fallback to mock on down.
         self.try_api(command)
             .unwrap_or_else(|| format!("+OK(mock-fallback) {command}"))
@@ -586,6 +634,14 @@ impl EsClient for RealEs {
         self.originate_with_domain(from, to, None)
     }
     fn kill(&self, call_id: &str) -> bool {
+        // Reject unsafe/implausible ids before touching the mock or ESL: a
+        // call id is interpolated into `uuid_kill <id>` and must be a single
+        // token (no control chars, newlines, or whitespace).
+        if !is_safe_esl_command(call_id)
+            || call_id.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return false;
+        }
         // Mock ids (`call-…`) live in the mock transport; anything else is
         // a real FS uuid (or legacy `real-…` synthetic) → `uuid_kill`.
         if call_id.starts_with("call-") {
@@ -598,5 +654,89 @@ impl EsClient for RealEs {
         // report unreachable (loud, no fake success).
         let _ = mock_kill(call_id);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_esl_command_accepts_normal_commands() {
+        for ok in [
+            "status",
+            "show channels as json",
+            "show registrations as json",
+            "originate user/1001@test.example.com &bridge(user/1002@test.example.com)",
+            "uuid_kill call-1001-1002-1",
+            "conference room@domain mute uuid",
+            "reloadxml",
+            "sofia profile internal rescan",
+        ] {
+            assert!(is_safe_esl_command(ok), "should allow {ok:?}");
+        }
+    }
+
+    #[test]
+    fn is_safe_esl_command_rejects_empty_and_control_chars() {
+        for bad in [
+            "",
+            "   ",
+            "\t",
+            "status\napi auth",
+            "status\r\napi status",
+            "status\rapi status",
+            "status\0api status",
+            "status\tapi status",
+            "status\x1f",
+            "status\x7f",
+            "originate user/1001 &bridge(api status\nother)",
+        ] {
+            assert!(!is_safe_esl_command(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn try_api_rejects_unsafe_command_and_password_without_connecting() {
+        let esl = RealEs::new("127.0.0.1", 1, "ClueCon");
+        assert!(esl.try_api("status\napi auth").is_none());
+        assert!(esl.try_api("").is_none());
+        assert!(esl.try_api("status\x7f").is_none());
+
+        let bad_password = RealEs::new("127.0.0.1", 1, "secret\napi auth");
+        assert!(bad_password.try_api("status").is_none());
+        let bad_password_cr = RealEs::new("127.0.0.1", 1, "secret\rapi auth");
+        assert!(bad_password_cr.try_api("status").is_none());
+    }
+
+    #[test]
+    fn real_es_api_does_not_mock_fallback_unsafe_commands() {
+        let esl = RealEs::new("127.0.0.1", 1, "ClueCon");
+        let resp = esl.api("status\napi auth");
+        assert!(!resp.contains("+OK"), "must not fake success: {resp}");
+        let bg = esl.bgapi("originate user/1001 &bridge(user/1002)\napi auth");
+        assert!(!bg.contains("+OK"), "must not fake success: {bg}");
+    }
+
+    #[test]
+    fn kill_rejects_unsafe_call_ids_before_mock() {
+        let esl = RealEs::new("127.0.0.1", 1, "ClueCon");
+        let cid = mock_originate("blocked-a", "blocked-b");
+        let unsafe_cid = format!("{cid}\napi status");
+        assert!(!esl.kill(&unsafe_cid));
+        assert!(!esl.kill(&format!("{cid} extra")));
+        // Mock channel still exists because unsafe kill never reached mock.
+        let still = mock_channels().into_iter().any(|c| c.uuid == cid);
+        assert!(still, "unsafe kill must not remove mock channel");
+        assert!(mock_kill(&cid), "cleanup mock channel");
+    }
+
+    #[test]
+    fn originate_with_domain_rejects_unsafe_legs_without_mock() {
+        let esl = RealEs::new("127.0.0.1", 1, "ClueCon");
+        let out = esl.originate_with_domain("1001\napi status", "1002", None);
+        assert!(out.starts_with("-ERR"), "got {out}");
+        let out = esl.originate_with_domain("1001", "1002\napi status", None);
+        assert!(out.starts_with("-ERR"), "got {out}");
     }
 }

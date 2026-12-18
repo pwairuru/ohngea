@@ -1,5 +1,5 @@
 import * as React from "react";
-import { apiFetch } from "../lib/api";
+import { API_BASE, apiFetch, authHeaders } from "../lib/api";
 import { DataTable } from "./DataTable";
 import type { Column } from "./types";
 import { PageHeader } from "./shell/PageHeader";
@@ -13,6 +13,38 @@ import { Pencil, Trash2, Power, PowerOff, RotateCcw, Play } from "lucide-react";
 import type { CrudConfig, CrudChildConfig, CrudField } from "../lib/fieldConfigs";
 
 export type FormState = Record<string, string | boolean>;
+
+/** Only allow http(s), blob, or root-relative playback URLs (never javascript:/data:). */
+export function isSafePlaybackUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  const u = url.trim();
+  if (!u) return false;
+  if (/[\u0000-\u001f\u007f]/.test(u)) return false;
+  if (u.startsWith("//")) return false;
+  if (u.startsWith("/")) return true;
+  if (u.toLowerCase().startsWith("blob:")) return true;
+  try {
+    const base = typeof window !== "undefined" && window.location ? window.location.origin : "http://localhost";
+    const parsed = new URL(u, base);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function openSafePlaybackUrl(url: unknown): boolean {
+  if (!isSafePlaybackUrl(url)) {
+    toast("Blocked unsafe playback URL");
+    return false;
+  }
+  try {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    toast("Unable to open playback");
+    return false;
+  }
+}
 
 export function emptyForm(fields: CrudField[]): FormState {
   const s: FormState = {};
@@ -123,10 +155,36 @@ export function ChildManager({ child, parentId }: { child: CrudChildConfig; pare
 
   const playRow = async (row: any) => {
     try {
-      const res: any = await apiFetch(`${resource}/${row[child.idKey]}/playback`);
-      const url = res?.url ?? res;
-      if (typeof url === "string" && url) window.open(url, "_blank");
-      else toast("No playback URL returned");
+      const playbackUrl = `${API_BASE}${resource}/${row[child.idKey]}/playback`;
+      const res = await fetch(playbackUrl, {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "*/*", ...(authHeaders() as Record<string, string>) },
+      });
+      if (!res.ok) {
+        let detail = "";
+        try { detail = await res.text(); } catch { /* ignore */ }
+        throw new Error(`${res.status} ${detail}`.trim());
+      }
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("application/json")) {
+        const data: any = await res.json();
+        const url = data?.playback_url ?? data?.url ?? data;
+        if (isSafePlaybackUrl(url)) openSafePlaybackUrl(url);
+        else toast("No playback URL returned");
+        return;
+      }
+      if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        toast("Audio playback is not supported in this browser");
+        return;
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      if (!openSafePlaybackUrl(objectUrl)) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
     } catch (err) { toastError(err); }
   };
 
@@ -278,8 +336,8 @@ export function FullCrudPage({ config, extraRowActions }: { config: CrudConfig; 
   const playback = async (row: any) => {
     try {
       const res: any = await apiFetch(`${config.resource}/${rowId(row)}/presign`);
-      const url = res?.url ?? res;
-      if (typeof url === "string" && url) window.open(url, "_blank", "noopener");
+      const url = res?.playback_url ?? res?.url ?? res;
+      if (typeof url === "string" && url) openSafePlaybackUrl(url);
       else toast("No playback URL returned");
     } catch (err) { toastError(err); }
   };

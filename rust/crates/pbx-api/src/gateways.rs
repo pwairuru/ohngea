@@ -6,7 +6,10 @@
 use axum::{
     http::StatusCode, response::IntoResponse, routing::post, Extension as AxExtension, Json, Router,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -351,39 +354,148 @@ async fn create_gateway(
 
 async fn list_gateways(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
-    axum::extract::Query(show_q): axum::extract::Query<crate::ShowQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "gateway_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
-        Err(_) => return Json(serde_json::json!({"data": [], "total": 0})).into_response(),
+        Err(_) => {
+            return (
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/gateways",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
+                Json(crate::paged_body(
+                    Vec::<serde_json::Value>::new(),
+                    0,
+                    page,
+                    per_page,
+                )),
+            )
+                .into_response();
+        }
     };
-    let show_all = crate::tenant::wants_all(&claims, show_q.show.as_deref(), "gateway_all");
+    let show_all = lq.wants_all(&claims, "gateway_all");
     if show_all {
         crate::routing_db::set_tenant_all(&txn).await;
     }
     let domain_id = crate::routing_db::domain(&claims);
+    use pbx_db::entities::gateways::Column as GwCol;
     let mut sel = pbx_db::entities::gateways::Entity::find();
     if !show_all {
         // PHP `gateway_domain` parity: holders also see global (NULL) rows.
         if crate::tenant::sees_domain_nulls(&claims, "gateway_domain") {
             sel = sel.filter(
                 Condition::any()
-                    .add(pbx_db::entities::gateways::Column::DomainId.eq(domain_id))
-                    .add(pbx_db::entities::gateways::Column::DomainId.is_null()),
+                    .add(GwCol::DomainId.eq(domain_id))
+                    .add(GwCol::DomainId.is_null()),
             );
         } else {
-            sel = sel.filter(pbx_db::entities::gateways::Column::DomainId.eq(domain_id));
+            sel = sel.filter(GwCol::DomainId.eq(domain_id));
         }
     }
-    let rows = sel.all(&txn).await.unwrap_or_default();
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                GwCol::Gateway,
+                GwCol::Username,
+                GwCol::Proxy,
+                GwCol::Profile,
+                GwCol::Context,
+                GwCol::Hostname,
+                GwCol::Description,
+                GwCol::AuthUsername,
+                GwCol::Realm,
+                GwCol::FromUser,
+                GwCol::FromDomain,
+                GwCol::OutboundProxy,
+                GwCol::RegisterProxy,
+                GwCol::Extension,
+                GwCol::CodecPrefs,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "gateway" | "name" | "gateway_name" => Some(ci_equals(GwCol::Gateway, value)),
+            "username" => Some(ci_equals(GwCol::Username, value)),
+            "proxy" => Some(ci_equals(GwCol::Proxy, value)),
+            "profile" => Some(ci_equals(GwCol::Profile, value)),
+            "context" => Some(ci_equals(GwCol::Context, value)),
+            "hostname" => Some(ci_equals(GwCol::Hostname, value)),
+            "description" => Some(ci_equals(GwCol::Description, value)),
+            "auth_username" => Some(ci_equals(GwCol::AuthUsername, value)),
+            "realm" => Some(ci_equals(GwCol::Realm, value)),
+            "extension" => Some(ci_equals(GwCol::Extension, value)),
+            "enabled" => parse_bool(value).map(|v| GwCol::Enabled.eq(v)),
+            "register" | "gateway_register" => {
+                parse_bool(value).map(|v| GwCol::GatewayRegister.eq(v))
+            }
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| GwCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("gateway");
+    sel = match sort_key {
+        "name" | "gateway_name" | "gateway" => sel.order_by(GwCol::Gateway, order.clone()),
+        "username" => sel.order_by(GwCol::Username, order.clone()),
+        "proxy" => sel.order_by(GwCol::Proxy, order.clone()),
+        "profile" => sel.order_by(GwCol::Profile, order.clone()),
+        "context" => sel.order_by(GwCol::Context, order.clone()),
+        "hostname" => sel.order_by(GwCol::Hostname, order.clone()),
+        "description" => sel.order_by(GwCol::Description, order.clone()),
+        "enabled" => sel.order_by(GwCol::Enabled, order.clone()),
+        "created_at" => sel.order_by(GwCol::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(GwCol::UpdatedAt, order.clone()),
+        "gateway_uuid" => sel.order_by(GwCol::GatewayUuid, order.clone()),
+        _ => sel.order_by(GwCol::Gateway, order.clone()),
+    };
+    if sort_key != "gateway_uuid" {
+        sel = sel.order_by(GwCol::GatewayUuid, order.clone());
+    }
+    let paginator = sel.paginate(&txn, per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let _ = txn.commit().await;
     let items: Vec<Gateway> = rows.iter().map(row_to_gateway).map(masked).collect();
-    let total = items.len();
-    Json(serde_json::json!({"data": items, "total": total})).into_response()
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/gateways",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
+        Json(crate::paged_body(items, total, page, per_page)),
+    )
+        .into_response()
 }
 
 async fn get_gateway(

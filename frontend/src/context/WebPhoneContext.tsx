@@ -1,11 +1,38 @@
 import * as React from "react";
-import { apiFetch } from "../lib/api";
+import { apiFetch, AUTH_CHANGED_EVENT } from "../lib/api";
+import type { AuthChangedDetail } from "../lib/api";
 import { reducer, initial, historyKey, getDeviceKey } from "./webphoneStore";
 import type { CallRecord, Contact } from "./webphoneStore";
 
 export type RegistrationState = "unconfigured"|"connecting"|"registered"|"unregistered"|"failed";
 export type CallState = "idle"|"trying"|"proceeding"|"early"|"confirmed"|"terminated"|"incoming";
 export type WebPhoneConfig = { sip_uri:string; wss_url:string; auth_user:string; password:string; display_name?:string; ice_servers?: any[] };
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const DIAL_DESTINATION_RE = /^[0-9*#+A-Za-z._-]{1,64}$/;
+
+/** Validate WebRTC signalling URL. Plain ws:// is allowed only for exact loopback hosts. */
+export function validateWssUrl(rawUrl: string): string | null {
+  const candidate = String(rawUrl ?? "").trim();
+  if (!candidate) return "WSS URL is required";
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return "WSS URL must start with wss:// or ws://";
+  }
+  if (parsed.protocol === "wss:") return null;
+  if (parsed.protocol === "ws:") {
+    if (LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return "ws:// only allowed for localhost — use wss:// for production";
+  }
+  return "WSS URL must start with wss:// or ws://";
+}
+
+/** Dial strings: digits, * # + and limited SIP user chars; no @ : ; whitespace or delimiters. */
+export function isValidDialDestination(dest: string): boolean {
+  return typeof dest === "string" && DIAL_DESTINATION_RE.test(dest);
+}
 
 type Ctx = {
   registrationState: RegistrationState;
@@ -50,12 +77,18 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
   const sessionRef=React.useRef<any>(null);
   const remoteAudioRef=React.useRef<HTMLAudioElement>(null);
   const ringtoneRef=React.useRef<HTMLAudioElement|null>(null);
+  const connectSeqRef=React.useRef(0);
+  const configRef=React.useRef<WebPhoneConfig|null>(null);
+  const callStateRef=React.useRef<CallState>("idle");
+  const [authTick,setAuthTick]=React.useState(0);
 
   const [storeState, dispatch] = React.useReducer(reducer, initial);
   const history = storeState.history as CallRecord[];
   const contacts = ((storeState as any).contacts ?? []) as Contact[];
   const durationRef = React.useRef(0);
   React.useEffect(()=>{ durationRef.current = duration; },[duration]);
+  React.useEffect(()=>{ configRef.current = config; },[config]);
+  React.useEffect(()=>{ callStateRef.current = callState; },[callState]);
 
   function getStorageKey(): string | null {
     try{ const token=localStorage.getItem("token"); if(!token) return null; const payload=JSON.parse(atob(token.split(".")[1])); return `webphone:cfg:${payload.domain_id}:${payload.sub}`; }catch{return null}
@@ -65,22 +98,99 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
     try{ const token=localStorage.getItem("token"); if(!token) return null; const payload=JSON.parse(atob(token.split(".")[1])); return historyKey(payload.domain_id, payload.sub); }catch{return null}
   }
 
+  function secretKeyFor(cfgKey: string): string {
+    return cfgKey.replace(/^webphone:cfg:/, "webphone:secret:");
+  }
+
+  // Public config lives in localStorage; SIP password is tab-scoped in sessionStorage.
+  // Legacy configs with inline plaintext password are migrated transparently on read.
+  function readStoredConfig(key: string): WebPhoneConfig | null {
+    try{
+      const raw = localStorage.getItem(key);
+      if(!raw) return null;
+      const parsed = JSON.parse(raw);
+      if(!parsed || typeof parsed !== "object") return null;
+      const secretKey = secretKeyFor(key);
+      let secret = "";
+      try{ secret = sessionStorage.getItem(secretKey) || ""; }catch{}
+      if(typeof parsed.password === "string" && parsed.password){
+        try{ sessionStorage.setItem(secretKey, parsed.password); }catch{}
+        const migrated = { ...parsed, password: parsed.password };
+        const publicCfg = { ...parsed };
+        delete publicCfg.password;
+        try{ localStorage.setItem(key, JSON.stringify(publicCfg)); }catch{}
+        return migrated as WebPhoneConfig;
+      }
+      if(secret) return { ...parsed, password: secret } as WebPhoneConfig;
+      return parsed as WebPhoneConfig;
+    }catch{ return null; }
+  }
+
+  function persistConfig(cfg: WebPhoneConfig){
+    const key = getStorageKey();
+    if(!key) return;
+    try{
+      const publicCfg: any = { ...cfg };
+      delete publicCfg.password;
+      localStorage.setItem(key, JSON.stringify(publicCfg));
+    }catch{}
+    try{
+      const secretKey = secretKeyFor(key);
+      if(cfg.password) sessionStorage.setItem(secretKey, cfg.password);
+      else sessionStorage.removeItem(secretKey);
+    }catch{}
+  }
+
+  function clearStoredConfig(key: string | null){
+    if(!key) return;
+    try{ localStorage.removeItem(key); }catch{}
+    try{ sessionStorage.removeItem(secretKeyFor(key)); }catch{}
+  }
+
+  function resetSessionState(){
+    connectSeqRef.current += 1;
+    stopRingtone();
+    const reg = regRef.current;
+    const ua = uaRef.current;
+    regRef.current = null; uaRef.current = null;
+    try{ Promise.resolve(reg?.unregister?.()).catch(()=>{}); }catch{}
+    try{ Promise.resolve(ua?.stop?.()).catch(()=>{}); }catch{}
+    sessionRef.current = null; setCurrentSession(null);
+    setConfig(null);
+    setRegistrationState("unconfigured");
+    setRegistrationError(null);
+    setCallState("idle");
+    setDuration(0);
+    setIsMuted(false);
+    setIsHeld(false);
+    dispatch({type:"HISTORY_LOAD", history:[]});
+    if(remoteAudioRef.current) remoteAudioRef.current.srcObject=null;
+  }
+
   // storageKey recomputed each render (no stale memo). Hydrate effect deps trigger when token appears after login.
   const storageKey = getStorageKey();
 
-  // hydrate + listen for same-tab token changes (login via addInitScript/localStorage.setItem doesn't fire storage event)
+  // hydrate when token changes (login/logout dispatch auth event; storage event covers other tabs)
   React.useEffect(()=>{
     const key = getStorageKey();
     if(key){
-      const raw=localStorage.getItem(key);
-      if(raw){ try{ const cfg=JSON.parse(raw); setConfig(cfg); setRegistrationState("unregistered"); }catch{} }
+      const cfg = readStoredConfig(key);
+      if(cfg){
+        setConfig(cfg);
+        setRegistrationState(s => (s==="registered" || s==="connecting") ? s : "unregistered");
+      }
     }
     const hk = getHistoryKey();
     if(hk){
-      const rawH=localStorage.getItem(hk);
-      if(rawH){ try{ const h=JSON.parse(rawH); dispatch({type:"HISTORY_LOAD", history:h}); }catch{} }
+      try{
+        const rawH = localStorage.getItem(hk);
+        if(rawH){
+          const h = JSON.parse(rawH);
+          if(Array.isArray(h)) dispatch({type:"HISTORY_LOAD", history:h});
+        }
+      }catch{}
     }
-  },[storageKey]);
+  },[storageKey, authTick]);
 
   // persist history to localStorage on every HISTORY_APPEND/CLEAR/LOAD via effect.
   // E2E: skip mount write when state is still initial-empty but storage holds
@@ -122,20 +232,62 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
   }
   function getHistoryKeyCb(): string | null { return getHistoryKey(); }
 
-  // keep hydrate reactive to token changes from login without reload: poll + storage/focus events
-  // use ref to avoid stale closure on history length inside interval/focus
   const historyLenRef = React.useRef(storeState.history.length);
   React.useEffect(()=>{ historyLenRef.current = storeState.history.length; },[storeState.history.length]);
-  React.useEffect(()=>{
-    const onStorage = (e: StorageEvent)=>{ if(e.key==="token" || e.key?.startsWith("webphone:cfg:") || e.key?.startsWith("webphone:history:")) { const k=getStorageKey(); if(k){ const raw=localStorage.getItem(k); if(raw){ try{ const cfg=JSON.parse(raw); setConfig(cfg); setRegistrationState(s=>s==="unconfigured"?"unregistered":s); }catch{} } } const hk=getHistoryKey(); if(hk){ const rawH=localStorage.getItem(hk); if(rawH){ try{ const h=JSON.parse(rawH); dispatch({type:"HISTORY_LOAD", history:h}); }catch{} } } } };
-    const onFocus = ()=>{ const k=getStorageKey(); if(k){ const raw=localStorage.getItem(k); if(raw && !config){ try{ const cfg=JSON.parse(raw); setConfig(cfg); setRegistrationState(s=>s==="unconfigured"?"unregistered":s); }catch{} } } const hk=getHistoryKey(); if(hk){ const rawH=localStorage.getItem(hk); if(rawH){ try{ const h=JSON.parse(rawH); if(h.length && historyLenRef.current===0) dispatch({type:"HISTORY_LOAD", history:h}); }catch{} } } };
-    window.addEventListener("storage", onStorage);
-    window.addEventListener("focus", onFocus as any);
-    const id = setInterval(()=>{ const k=getStorageKey(); if(k && !config){ const raw=localStorage.getItem(k); if(raw){ try{ const cfg=JSON.parse(raw); setConfig(c=>c||JSON.parse(raw)); setRegistrationState(s=>s==="unconfigured"?"unregistered":s); }catch{} } } const hk=getHistoryKey(); if(hk){ const rawH=localStorage.getItem(hk); if(rawH && historyLenRef.current===0){ try{ const h=JSON.parse(rawH); if(h.length) dispatch({type:"HISTORY_LOAD", history:h}); }catch{} } } }, 1000);
-    return ()=>{ window.removeEventListener("storage", onStorage); window.removeEventListener("focus", onFocus as any); clearInterval(id); };
-  },[config?.sip_uri, storeState.history.length]);
 
-  // auto-connect if config + enabled
+  // React to same-tab auth changes (login/logout events) and cross-tab storage/focus changes.
+  React.useEffect(()=>{
+    const onAuthChanged = (e: Event)=>{
+      const detail = (e as CustomEvent<AuthChangedDetail>).detail;
+      if(detail && detail.authenticated === false) resetSessionState();
+      setAuthTick(t=>t+1);
+    };
+    window.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    return ()=> window.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[]);
+
+  React.useEffect(()=>{
+    const onStorage = (e: StorageEvent)=>{
+      if(e.key === "token" && !e.newValue){
+        resetSessionState();
+        setAuthTick(t=>t+1);
+        return;
+      }
+      if(e.key === "token" || e.key?.startsWith("webphone:cfg:") || e.key?.startsWith("webphone:history:") || e.key?.startsWith("webphone:secret:")){
+        setAuthTick(t=>t+1);
+      }
+    };
+    const onFocus = ()=>{
+      const k = getStorageKey();
+      if(k){
+        const cfg = readStoredConfig(k);
+        if(cfg && !configRef.current){
+          setConfig(cfg);
+          setRegistrationState(s => s==="unconfigured" ? "unregistered" : s);
+        }
+        const hk = getHistoryKey();
+        if(hk){
+          try{
+            const rawH = localStorage.getItem(hk);
+            if(rawH){
+              const h = JSON.parse(rawH);
+              if(Array.isArray(h) && h.length && historyLenRef.current === 0) dispatch({type:"HISTORY_LOAD", history:h});
+            }
+          }catch{}
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocus);
+    return ()=>{
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[]);
+
+  // auto-connect if config + enabled (skip when a UA is already active/connecting)
   React.useEffect(()=>{
     if(!config) return;
     const domainId = localStorage.getItem("domain_id") || (()=>{
@@ -145,9 +297,9 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
     let cancelled = false;
     apiFetch(`/domains/${domainId}/webrtc_settings`).then((s:any)=>{
       if(cancelled) return;
-      if(s?.enabled) connect(config);
-    }).catch((e:any)=>{
-      if(!cancelled) console.warn("webrtc_settings fetch failed", e?.message || e);
+      if(s?.enabled && !uaRef.current) connect(config);
+    }).catch(()=>{
+      // settings lookup failure leaves the phone unregistered; UI exposes state
     });
     return ()=>{ cancelled = true; };
     // eslint-disable-next-line
@@ -156,9 +308,12 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
   // provider unmount cleanup
   React.useEffect(()=>{
     return ()=>{
-      try{ regRef.current?.unregister(); }catch{}
-      try{ uaRef.current?.stop(); }catch{}
-      uaRef.current=null; regRef.current=null;
+      connectSeqRef.current += 1;
+      const reg = regRef.current;
+      const ua = uaRef.current;
+      regRef.current = null; uaRef.current = null;
+      try{ Promise.resolve(reg?.unregister?.()).catch(()=>{}); }catch{}
+      try{ Promise.resolve(ua?.stop?.()).catch(()=>{}); }catch{}
       stopRingtone();
       if(remoteAudioRef.current) remoteAudioRef.current.srcObject=null;
     };
@@ -224,30 +379,50 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
       };
       // @ts-ignore
       pc.ontrack = handler;
-      try{ pc.addEventListener("track", handler); }catch{}
     }catch{}
   }
 
+  async function cleanupConnection(){
+    stopRingtone();
+    const reg = regRef.current;
+    const ua = uaRef.current;
+    regRef.current = null; uaRef.current = null;
+    sessionRef.current = null; setCurrentSession(null);
+    setCallState("idle"); setDuration(0); setIsMuted(false); setIsHeld(false);
+    if(remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    try{ await reg?.unregister?.(); }catch{}
+    try{ await ua?.stop?.(); }catch{}
+  }
+
   async function connect(cfg:WebPhoneConfig){
-    setRegistrationState("connecting"); setRegistrationError(null);
+    const gen = ++connectSeqRef.current;
+    let ua:any = null;
     try{
+      await cleanupConnection();
+      if(gen !== connectSeqRef.current) return;
+      const urlError = validateWssUrl(cfg?.wss_url || "");
+      if(urlError) throw new Error(urlError);
+      setRegistrationState("connecting"); setRegistrationError(null);
       const { UserAgent, Registerer } = await import("sip.js");
       const uri = UserAgent.makeURI(cfg.sip_uri);
       if(!uri) throw new Error("Invalid SIP URI");
-      const ua = new UserAgent({
+      ua = new UserAgent({
         uri,
         transportOptions: { server: cfg.wss_url, iceServers: cfg.ice_servers },
         authorizationUsername: cfg.auth_user,
         authorizationPassword: cfg.password,
         displayName: cfg.display_name,
       } as any);
+      if(gen !== connectSeqRef.current){ try{ await ua.stop(); }catch{} return; }
       ua.delegate = {
         onInvite: (inv:any)=>{
+          if(gen !== connectSeqRef.current) return;
           sessionRef.current=inv;
           setCurrentSession(inv);
           setCallState("incoming");
           startRingtone();
           inv.stateChange.addListener((st:any)=>{
+            if(gen !== connectSeqRef.current) return;
             if(st==="Established"){ setCallState("confirmed"); stopRingtone(); attachRemoteStream(inv); }
             if(st==="Terminated") {
               stopRingtone();
@@ -272,39 +447,53 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
         }
       };
       await ua.start();
+      if(gen !== connectSeqRef.current){ try{ await ua.stop(); }catch{} return; }
       const registerer = new Registerer(ua);
+      uaRef.current = ua; regRef.current = registerer;
       // @ts-ignore
       registerer.stateChange.addListener((state:string)=>{
+        if(gen !== connectSeqRef.current) return;
         if(state==="Registered") setRegistrationState("registered");
         else if(state==="Unregistered") setRegistrationState("unregistered");
         else if(state==="Terminated") setRegistrationState("failed");
       });
       await registerer.register();
-      uaRef.current=ua; regRef.current=registerer;
-      const key = getStorageKey();
-      if(key) localStorage.setItem(key, JSON.stringify(cfg));
+      if(gen !== connectSeqRef.current){
+        if(uaRef.current === ua){ uaRef.current = null; regRef.current = null; }
+        try{ await registerer.unregister(); }catch{}
+        try{ await ua.stop(); }catch{}
+        return;
+      }
+      persistConfig(cfg);
       setConfig(cfg);
       setRegistrationState("registered");
     }catch(e:any){
-      setRegistrationState("failed"); setRegistrationError(e.message?.slice(0,300) || "connect failed");
+      if(ua){
+        if(uaRef.current === ua){ uaRef.current = null; regRef.current = null; }
+        try{ await ua.stop(); }catch{}
+      }
+      if(gen === connectSeqRef.current){
+        setRegistrationState("failed"); setRegistrationError(e?.message?.slice(0,300) || "connect failed");
+      }
     }
   }
 
   async function disconnect(){
+    connectSeqRef.current += 1;
     stopRingtone();
-    try{ await regRef.current?.unregister(); await uaRef.current?.stop(); }catch{}
-    uaRef.current=null; regRef.current=null;
-    sessionRef.current=null; setCurrentSession(null);
-    setRegistrationState("unconfigured"); setCallState("idle"); setDuration(0);
-    if(remoteAudioRef.current) remoteAudioRef.current.srcObject=null;
+    await cleanupConnection();
+    setRegistrationState("unconfigured"); setRegistrationError(null); setCallState("idle"); setDuration(0);
     const key = getStorageKey();
-    if(key) localStorage.removeItem(key);
+    clearStoredConfig(key);
     setConfig(null);
   }
   async function call(dest:string){
+    if(!isValidDialDestination(dest)) throw new Error("Invalid destination");
     if(!uaRef.current) throw new Error("not registered");
     const { Inviter, SessionState, UserAgent } = await import("sip.js");
-    const uri = UserAgent.makeURI(`sip:${dest}@${config?.sip_uri.split("@")[1]}`);
+    const sipDomain = config?.sip_uri?.split("@")[1] ?? configRef.current?.sip_uri?.split("@")[1];
+    if(!sipDomain) throw new Error("Invalid SIP URI");
+    const uri = UserAgent.makeURI(`sip:${dest}@${sipDomain}`);
     if(!uri) throw new Error("bad dest");
     let audioConstraint: any = true;
     try{
@@ -342,7 +531,25 @@ export function WebPhoneProvider({children}:{children:React.ReactNode}){
     setTimeout(()=>attachRemoteStream(inv), 100);
     await inv.invite();
   }
-  async function hangup(){ stopRingtone(); try{ await sessionRef.current?.bye(); }catch{} setCallState("idle"); sessionRef.current=null; setCurrentSession(null); setDuration(0); if(remoteAudioRef.current) remoteAudioRef.current.srcObject=null; }
+  async function hangup(){
+    stopRingtone();
+    const session = sessionRef.current;
+    const state = callStateRef.current;
+    try{
+      if(session){
+        if(state==="incoming" || (typeof session.reject === "function" && typeof session.bye !== "function")){
+          await session.reject();
+        } else if((state==="trying" || state==="proceeding") && typeof session.cancel === "function"){
+          await session.cancel();
+        } else if(typeof session.bye === "function"){
+          await session.bye();
+        } else if(typeof session.reject === "function"){
+          await session.reject();
+        }
+      }
+    }catch{}
+    setCallState("idle"); sessionRef.current=null; setCurrentSession(null); setDuration(0); if(remoteAudioRef.current) remoteAudioRef.current.srcObject=null;
+  }
   async function answer(){ stopRingtone(); try{ await sessionRef.current?.accept(); setCallState("confirmed"); if(sessionRef.current) attachRemoteStream(sessionRef.current); }catch{} }
   async function reject(){ stopRingtone(); try{ await sessionRef.current?.reject(); }catch{} setCallState("idle"); sessionRef.current=null; setCurrentSession(null); setDuration(0); }
   function mute(v:boolean){ try{ const pc=sessionRef.current?.sessionDescriptionHandler?.peerConnection; pc?.getSenders().forEach((s:any)=>{ if(s.track?.kind==="audio") s.track.enabled=!v; }); }catch{} setIsMuted(v); }

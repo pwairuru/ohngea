@@ -121,8 +121,32 @@ pub async fn smtp_send(
     from_addr: &str,
 ) -> Result<bool, String> {
     let host = std::env::var("SMTP_HOST").unwrap_or_else(|_| "localhost".to_owned());
-    if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host.contains("test") {
-        return Ok(true); // mock success (Python parity)
+    let is_test_host =
+        host.is_empty() || host == "localhost" || host == "127.0.0.1" || host.contains("test");
+    if is_test_host {
+        // Debug/test parity keeps the mock contract; release builds must
+        // never mark mail sent without a real configured relay.
+        #[cfg(debug_assertions)]
+        {
+            return Ok(true);
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            return Err("SMTP_HOST is not configured for production".to_owned());
+        }
+    }
+    for (label, value) in [("from", from_addr), ("to", to), ("subject", subject)] {
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(format!("invalid {label} header: newline/control character"));
+        }
+    }
+    let mut data_body = String::new();
+    for line in body.replace("\r\n", "\n").split('\n') {
+        if line.starts_with('.') {
+            data_body.push('.');
+        }
+        data_body.push_str(line);
+        data_body.push_str("\r\n");
     }
     let port: u16 = std::env::var("SMTP_PORT")
         .ok()
@@ -174,7 +198,7 @@ pub async fn smtp_send(
     if !resp.starts_with("354") {
         return Err(format!("DATA rejected: {resp}"));
     }
-    let data = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body}\r\n.\r\n");
+    let data = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{data_body}.\r\n");
     let resp = cmd(&mut wh, &mut r, &data).await?;
     let _ = cmd(&mut wh, &mut r, "QUIT\r\n").await;
     if resp.starts_with("250") {
@@ -226,6 +250,20 @@ async fn submit_email(
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"detail": "email_from and email_to required"})),
+        )
+            .into_response();
+    }
+    if [&payload.email_from, &payload.email_to]
+        .iter()
+        .any(|v| v.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
+        || payload
+            .email_subject
+            .as_deref()
+            .is_some_and(|s| s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "email fields must not contain newlines"})),
         )
             .into_response();
     }

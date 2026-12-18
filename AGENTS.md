@@ -16,7 +16,7 @@ No Python. No PHP in this repo.
 ```bash
 cd rust && cargo test -p pbx-api -p pbx-core -p pbx-db -p pbx-fs
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
-JWT_SECRET='<strong-random>' ./target/release/pbx-api   # :8000; release refuses to boot on test-secret/dev-secret-change
+JWT_SECRET='<strong-random>' ./target/release/ongeapbx-api   # :8000; release refuses to boot on test-secret/dev-secret-change
 cd frontend && npx playwright test --headed
 ```
 

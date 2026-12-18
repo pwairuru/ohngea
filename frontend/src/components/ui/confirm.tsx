@@ -31,7 +31,7 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
       <Dialog open={state !== null} onOpenChange={(o) => !o && close(false)}>
         {state && (
           <div data-testid="confirm-dialog">
-            <h3 className="text-lg font-semibold">{state.title}</h3>
+            <h3 id="dialog-title" className="text-lg font-semibold">{state.title}</h3>
             {state.description && <p className="text-sm text-muted-foreground mt-1">{state.description}</p>}
             <div className="flex justify-end gap-2 mt-6">
               <Button variant="outline" onClick={() => close(false)} data-testid="confirm-cancel">{state.cancelLabel ?? "Cancel"}</Button>

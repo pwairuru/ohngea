@@ -6,7 +6,7 @@
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, Set,
+    QueryFilter, QuerySelect, Set,
 };
 use uuid::Uuid;
 
@@ -353,6 +353,48 @@ pub async fn seed_dialplans(
     Ok(n)
 }
 
+/// Point the seeded `default`-domain bridges at a freshly bootstrapped
+/// tenant (`...@default` -> `...@domain`). The Sofia profile hunts the
+/// single `default` dialplan context, so these rows must bridge into the
+/// tenant or every call 404s NO_ROUTE_DESTINATION. Idempotent (only rows
+/// still pointing at `@default` change). Returns rows updated.
+pub async fn repoint_default_bridges(
+    db: &DatabaseConnection,
+    domain_name: &str,
+) -> Result<u64, DbErr> {
+    if domain_name == "default" {
+        return Ok(0);
+    }
+    let default_dom = domains::Entity::find()
+        .filter(domains::Column::DomainName.eq("default"))
+        .one(db)
+        .await?;
+    let Some(default_dom) = default_dom else {
+        return Ok(0);
+    };
+    let dp_ids: Vec<Uuid> = dialplans::Entity::find()
+        .select_only()
+        .column(dialplans::Column::DialplanUuid)
+        .filter(dialplans::Column::DomainId.eq(default_dom.domain_id))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut n = 0u64;
+    for det in dialplan_details::Entity::find()
+        .filter(dialplan_details::Column::DialplanUuid.is_in(dp_ids))
+        .filter(dialplan_details::Column::Data.contains("@default"))
+        .all(db)
+        .await?
+    {
+        let mut am: dialplan_details::ActiveModel = det.into();
+        let data: String = am.data.clone().unwrap();
+        am.data = Set(data.replace("@default", &format!("@{domain_name}")));
+        am.update(db).await?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Seed per-domain SIP profiles + domains + settings. Mirrors
 /// `app/seeds/sip_profiles.py::seed_sip_profiles`.
 ///
@@ -530,6 +572,13 @@ pub async fn seed_on_boot(
     if lang_n == 0 {
         total += seed_reference(db).await?;
     }
+    // Identity bootstrap must be idempotent on every boot, not only first
+    // install: existing databases need the explicit `superadmin` permission
+    // row + global group grants (group names are no longer treated as
+    // permissions). These helpers skip already-present rows.
+    total += seed_bootstrap_permissions(db).await?;
+    let superadmin_group = seed_bootstrap_groups(db).await?;
+    total += seed_bootstrap_group_permissions(db, superadmin_group).await?;
     Ok(total)
 }
 
@@ -594,6 +643,7 @@ pub async fn resolve_setting(
 /// catalog seeds exactly what the Rust handlers check so a fresh bootstrap
 /// yields working `user_permissions` rows with no dead names.
 pub static BOOTSTRAP_PERMISSIONS: &[&str] = &[
+    "superadmin",
     "access_control_add",
     "access_control_delete",
     "access_control_edit",

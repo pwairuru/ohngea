@@ -14,7 +14,8 @@
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
 };
 
 // ---- models ----
@@ -249,20 +250,29 @@ async fn create_device(
 
 async fn list_devices(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<crate::PageQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "device_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = pq.normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
-    let show_all = crate::tenant::wants_all(&claims, pq.show.as_deref(), "device_all");
+    let show_all = lq.wants_all(&claims, "device_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(_) => {
             return (
-                crate::paged_headers("/api/v1/devices", page, per_page, 0),
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/devices",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
                 Json(crate::paged_body(
                     Vec::<serde_json::Value>::new(),
                     0,
@@ -285,12 +295,85 @@ async fn list_devices(
                 .add(devices::Column::DomainId.is_null()),
         );
     }
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                devices::Column::Mac,
+                devices::Column::Label,
+                devices::Column::DeviceLabel,
+                devices::Column::Vendor,
+                devices::Column::DeviceVendor,
+                devices::Column::Model,
+                devices::Column::DeviceModel,
+                devices::Column::DeviceAddress,
+                devices::Column::DeviceUsername,
+                devices::Column::DeviceDescription,
+                devices::Column::DeviceLocation,
+                devices::Column::DeviceSerialNumber,
+                devices::Column::DeviceTemplate,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "mac" => Some(ci_equals(devices::Column::Mac, value)),
+            "vendor" | "device_vendor" => Some(ci_equals(devices::Column::Vendor, value)),
+            "model" | "device_model" => Some(ci_equals(devices::Column::DeviceModel, value)),
+            "label" | "device_label" | "name" => Some(ci_equals(devices::Column::Label, value)),
+            "description" | "device_description" => {
+                Some(ci_equals(devices::Column::DeviceDescription, value))
+            }
+            "device_address" => Some(ci_equals(devices::Column::DeviceAddress, value)),
+            "device_username" => Some(ci_equals(devices::Column::DeviceUsername, value)),
+            "device_template" => Some(ci_equals(devices::Column::DeviceTemplate, value)),
+            "device_location" => Some(ci_equals(devices::Column::DeviceLocation, value)),
+            "enabled" => parse_bool(value).map(|v| devices::Column::Enabled.eq(v)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| devices::Column::DomainId.eq(v)),
+            "device_profile_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| devices::Column::DeviceProfileUuid.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("label");
+    sel = match sort_key {
+        "mac" => sel.order_by(devices::Column::Mac, order.clone()),
+        "vendor" | "device_vendor" => sel.order_by(devices::Column::Vendor, order.clone()),
+        "model" | "device_model" => sel.order_by(devices::Column::Model, order.clone()),
+        "enabled" => sel.order_by(devices::Column::Enabled, order.clone()),
+        "device_address" => sel.order_by(devices::Column::DeviceAddress, order.clone()),
+        "device_username" => sel.order_by(devices::Column::DeviceUsername, order.clone()),
+        "description" | "device_description" => {
+            sel.order_by(devices::Column::DeviceDescription, order.clone())
+        }
+        "created_at" => sel.order_by(devices::Column::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(devices::Column::UpdatedAt, order.clone()),
+        "device_uuid" => sel.order_by(devices::Column::DeviceUuid, order.clone()),
+        _ => sel.order_by(devices::Column::Label, order.clone()),
+    };
+    if sort_key != "device_uuid" {
+        sel = sel.order_by(devices::Column::DeviceUuid, order.clone());
+    }
     let paginator = sel.paginate(&txn, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     // One batched child query per page (was: N+1 `device_lines::one()`
     // per device row). First line per device wins, matching old `.one()`.
     let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.device_uuid).collect();
@@ -314,7 +397,13 @@ async fn list_devices(
         data.push(ser_device(r, line));
     }
     (
-        crate::paged_headers("/api/v1/devices", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/devices",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()

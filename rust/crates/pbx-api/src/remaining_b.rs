@@ -660,7 +660,10 @@ async fn create_phrase(
         updated_at: Set(now),
     };
     match am.insert(db).await {
-        Ok(r) => (StatusCode::CREATED, Json(ser_phrase(&r))).into_response(),
+        Ok(r) => {
+            crate::fs_xml::invalidate_prefix("languages:");
+            (StatusCode::CREATED, Json(ser_phrase(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "phrase insert failed");
             (
@@ -768,7 +771,10 @@ async fn patch_phrase(
     }
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
-        Ok(r) => (StatusCode::OK, Json(ser_phrase(&r))).into_response(),
+        Ok(r) => {
+            crate::fs_xml::invalidate_prefix("languages:");
+            (StatusCode::OK, Json(ser_phrase(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "phrase update failed");
             (
@@ -794,6 +800,7 @@ async fn delete_phrase(
         Some(r) => {
             let am: phrases::ActiveModel = r.into();
             let _ = am.delete(db).await;
+            crate::fs_xml::invalidate_prefix("languages:");
             StatusCode::NO_CONTENT.into_response()
         }
         None => {
@@ -838,7 +845,10 @@ async fn create_phrase_detail(
         ..Default::default()
     };
     match am.insert(db).await {
-        Ok(d) => (StatusCode::CREATED, Json(ser_phrase_detail(&d))).into_response(),
+        Ok(d) => {
+            crate::fs_xml::invalidate_prefix("languages:");
+            (StatusCode::CREATED, Json(ser_phrase_detail(&d))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "phrase detail insert failed");
             (
@@ -1135,7 +1145,10 @@ async fn create_nt(
         updated_at: Set(now),
     };
     match am.insert(db).await {
-        Ok(r) => (StatusCode::CREATED, Json(ser_nt(&r))).into_response(),
+        Ok(r) => {
+            crate::fs_xml::invalidate_key("configuration:translate.conf");
+            (StatusCode::CREATED, Json(ser_nt(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "nt insert failed");
             (
@@ -1227,7 +1240,10 @@ async fn patch_nt(
     }
     am.updated_at = Set(crate::routing_db::now());
     match am.update(db).await {
-        Ok(r) => (StatusCode::OK, Json(ser_nt(&r))).into_response(),
+        Ok(r) => {
+            crate::fs_xml::invalidate_key("configuration:translate.conf");
+            (StatusCode::OK, Json(ser_nt(&r))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "nt update failed");
             (
@@ -1253,6 +1269,7 @@ async fn delete_nt(
         Some(r) => {
             let am: number_translations::ActiveModel = r.into();
             let _ = am.delete(db).await;
+            crate::fs_xml::invalidate_key("configuration:translate.conf");
             StatusCode::NO_CONTENT.into_response()
         }
         None => {
@@ -1307,7 +1324,10 @@ async fn create_nt_detail(
         updated_at: Set(now),
     };
     match am.insert(db).await {
-        Ok(d) => (StatusCode::CREATED, Json(ser_nt_detail(&d))).into_response(),
+        Ok(d) => {
+            crate::fs_xml::invalidate_key("configuration:translate.conf");
+            (StatusCode::CREATED, Json(ser_nt_detail(&d))).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "nt detail insert failed");
             (

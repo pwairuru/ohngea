@@ -19,16 +19,20 @@ WORKDIR /app
 # LLVM opts). With them only changed crates rebuild — same incrementality
 # as local `cargo build`. The binary must be copied out of the cached
 # target dir within the same RUN (cache mounts are not image layers).
+# Cap cargo parallelism inside the image build: without this the builder
+# uses all host CPUs and fat-LTO linking can OOM small hosts (same reason
+# ~/.cargo/config.toml sets jobs=3 on dev machines).
+ENV CARGO_BUILD_JOBS=3
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo build --release -p pbx-api && cp /app/target/release/pbx-api /app/pbx-api
+    cargo build --release -p pbx-api && cp /app/target/release/ongeapbx-api /app/ongeapbx-api
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/pbx-api /usr/local/bin/pbx-api
+COPY --from=builder /app/ongeapbx-api /usr/local/bin/ongeapbx-api
 EXPOSE 8000
 # Migrate on boot: pbx-api runs `pbx_db::migration::Migrator::up` at startup
 # (see pbx-api src/main.rs + routing_db::init_db) before serving, so Postgres
 # schema/RLS/views are current even on fresh `db` volumes.
-CMD ["pbx-api"]
+CMD ["ongeapbx-api"]

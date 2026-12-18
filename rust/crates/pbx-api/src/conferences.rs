@@ -122,8 +122,17 @@ async fn create_conf(
     let id = crate::routing_db::new_uuid();
     let now = crate::routing_db::now();
     // PHP mints the dialplan row alongside the conference.
-    let dp_id = crate::ring_groups::parse_dialplan_id(payload.dialplan_uuid.as_deref())
-        .unwrap_or_else(crate::ring_groups::new_dialplan_id);
+    let dp_id = match crate::ring_groups::resolve_supplied_dialplan(
+        db,
+        Some(domain),
+        payload.dialplan_uuid.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => crate::ring_groups::new_dialplan_id(),
+        Err(e) => return e.into_response(),
+    };
     let am = conferences::ActiveModel {
         conference_uuid: Set(id.clone()),
         domain_id: Set(Some(domain)),
@@ -333,7 +342,17 @@ async fn patch_conf(
             }
         };
     }
-    set_str!(dialplan_uuid);
+    if payload.get("dialplan_uuid").is_some() {
+        if let Some(raw) = payload.get("dialplan_uuid").and_then(|v| v.as_str()) {
+            match crate::ring_groups::resolve_supplied_dialplan(db, Some(domain), Some(raw)).await {
+                Ok(Some(id)) => am.dialplan_uuid = Set(Some(id.to_string())),
+                Ok(None) => am.dialplan_uuid = Set(None),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            am.dialplan_uuid = Set(None);
+        }
+    }
     set_str!(pin_number);
     set_str!(email_address);
     set_str!(account_code);
@@ -346,11 +365,8 @@ async fn patch_conf(
         Ok(r) => {
             // Refresh the linked dialplan (PHP parity); extension/profile
             // changes re-point the conference data string.
-            let dp_id = crate::ring_groups::parse_dialplan_id(
-                payload.get("dialplan_uuid").and_then(|v| v.as_str()),
-            )
-            .or_else(|| crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref()))
-            .unwrap_or_else(crate::ring_groups::new_dialplan_id);
+            let dp_id = crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref())
+                .unwrap_or_else(crate::ring_groups::new_dialplan_id);
             let domain_name = crate::ring_groups::resolve_domain_name(
                 db,
                 domain,
@@ -433,11 +449,12 @@ async fn delete_conf(
             .into_response();
     };
     let dp_link = crate::ring_groups::parse_dialplan_id(r.dialplan_uuid.as_deref());
+    let dp_domain = r.domain_id;
     let am: conferences::ActiveModel = r.into();
     match am.delete(db).await {
         Ok(_) => {
             if let Some(dp) = dp_link {
-                crate::ring_groups::delete_app_dialplan(db, domain, dp).await;
+                crate::ring_groups::delete_app_dialplan(db, dp_domain, dp).await;
             } else {
                 crate::fs_xml::invalidate_cache();
             }
@@ -591,14 +608,10 @@ fn conf_spec(
     description: Option<String>,
 ) -> crate::ring_groups::AppDialplan {
     use crate::ring_groups::{
-        fanout_action, fanout_action_inline, AppDialplan, FanoutCondition, CONF_APP_UUID,
+        fanout_action, fanout_action_inline, fanout_escape, AppDialplan, FanoutCondition,
+        CONF_APP_UUID,
     };
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    };
+    let esc = fanout_escape;
     let pin_suffix = pin
         .filter(|p| !p.trim().is_empty())
         .map(|p| format!("+{}", p.trim()))
@@ -639,8 +652,11 @@ fn conf_spec(
 
 // ---- xml ----
 pub fn build_conference_dialplan_xml(name: &str, extension: &str) -> String {
+    use crate::ring_groups::fanout_escape;
+    let name_esc = fanout_escape(name);
     format!(
-        "<extension name=\"{name}\"><condition field=\"destination_number\" expression=\"^{extension}$\"><action application=\"conference\" data=\"{name}@default\"/></condition></extension>"
+        "<extension name=\"{name_esc}\"><condition field=\"destination_number\" expression=\"^{}$\"><action application=\"conference\" data=\"{name_esc}@default\"/></condition></extension>",
+        fanout_escape(extension)
     )
 }
 
@@ -673,5 +689,13 @@ mod tests {
     fn conference_xml_bridges_into_room() {
         let xml = build_conference_dialplan_xml("team", "3000");
         assert!(xml.contains("team") && xml.contains("3000") && xml.contains("conference"));
+    }
+
+    #[test]
+    fn conference_xml_escapes_name_and_extension() {
+        let xml = build_conference_dialplan_xml("t\"<x>", "30&00");
+        assert!(!xml.contains("<x>"));
+        assert!(xml.contains("t&quot;&lt;x&gt;"));
+        assert!(xml.contains("30&amp;00"));
     }
 }

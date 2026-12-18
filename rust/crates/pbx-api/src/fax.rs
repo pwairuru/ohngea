@@ -5,7 +5,8 @@
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Extension, Json, Router};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
 };
 use serde::Serialize;
 
@@ -287,21 +288,30 @@ async fn create_fax(
 
 async fn list_fax(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<crate::PageQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "fax_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = pq.normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let show_all = crate::tenant::wants_all(&claims, pq.show.as_deref(), "fax_extension_view_all");
+    let show_all = lq.wants_all(&claims, "fax_extension_view_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(_) => {
             return (
-                crate::paged_headers("/api/v1/fax", page, per_page, 0),
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/fax",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
                 Json(crate::paged_body(
                     Vec::<serde_json::Value>::new(),
                     0,
@@ -315,6 +325,7 @@ async fn list_fax(
     if show_all {
         crate::routing_db::set_tenant_all(&txn).await;
     }
+    use faxes::Column as FaCol;
     let mut sel = faxes::Entity::find();
     if !show_all {
         // PHP three-tier visibility (app/fax/fax.php): domain perm sees
@@ -324,8 +335,8 @@ async fn list_fax(
         {
             sel = sel.filter(
                 Condition::any()
-                    .add(faxes::Column::DomainId.eq(domain))
-                    .add(faxes::Column::DomainId.is_null()),
+                    .add(FaCol::DomainId.eq(domain))
+                    .add(FaCol::DomainId.is_null()),
             );
         } else {
             let mine: Vec<String> = fax_users::Entity::find()
@@ -337,19 +348,84 @@ async fn list_fax(
                 .map(|r| r.fax_uuid)
                 .collect();
             sel = sel
-                .filter(faxes::Column::DomainId.eq(domain))
-                .filter(faxes::Column::FaxUuid.is_in(mine));
+                .filter(FaCol::DomainId.eq(domain))
+                .filter(FaCol::FaxUuid.is_in(mine));
         }
+    }
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                FaCol::FaxExtension,
+                FaCol::FaxName,
+                FaCol::Description,
+                FaCol::FaxDestinationNumber,
+                FaCol::FaxPrefix,
+                FaCol::FaxCallerIdName,
+                FaCol::FaxCallerIdNumber,
+                FaCol::FaxEmailConnectionHost,
+                FaCol::FaxEmailConnectionUsername,
+                FaCol::FaxForwardNumber,
+                FaCol::Accountcode,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::{ci_equals, parse_bool};
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "fax_extension" | "extension" => Some(ci_equals(FaCol::FaxExtension, value)),
+            "fax_name" | "name" => Some(ci_equals(FaCol::FaxName, value)),
+            "description" => Some(ci_equals(FaCol::Description, value)),
+            "fax_prefix" => Some(ci_equals(FaCol::FaxPrefix, value)),
+            "fax_destination_number" => Some(ci_equals(FaCol::FaxDestinationNumber, value)),
+            "fax_email_connection_host" => Some(ci_equals(FaCol::FaxEmailConnectionHost, value)),
+            "accountcode" => Some(ci_equals(FaCol::Accountcode, value)),
+            "enabled" => parse_bool(value).map(|v| FaCol::Enabled.eq(v)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| FaCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("fax_name");
+    sel = match sort_key {
+        "fax_extension" | "extension" => sel.order_by(FaCol::FaxExtension, order.clone()),
+        "description" => sel.order_by(FaCol::Description, order.clone()),
+        "enabled" => sel.order_by(FaCol::Enabled, order.clone()),
+        "fax_destination_number" => sel.order_by(FaCol::FaxDestinationNumber, order.clone()),
+        "fax_prefix" => sel.order_by(FaCol::FaxPrefix, order.clone()),
+        "created_at" => sel.order_by(FaCol::CreatedAt, order.clone()),
+        "updated_at" => sel.order_by(FaCol::UpdatedAt, order.clone()),
+        "fax_uuid" => sel.order_by(FaCol::FaxUuid, order.clone()),
+        _ => sel.order_by(FaCol::FaxName, order.clone()),
+    };
+    if sort_key != "fax_uuid" {
+        sel = sel.order_by(FaCol::FaxUuid, order.clone());
     }
     let paginator = sel.paginate(&txn, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser_fax).collect();
     (
-        crate::paged_headers("/api/v1/fax", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/fax",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()
@@ -647,10 +723,14 @@ async fn upload_file(
         fax_caller_id_number: Set(None),
         fax_date: Set(None),
         fax_epoch: Set(None),
-        fax_base64: Set(payload
-            .get("fax_base64")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)),
+        fax_base64: Set(["fax_base64", "file_base64", "fax_file_base64"]
+            .iter()
+            .find_map(|key| {
+                payload
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })),
         read_date: Set(None),
     };
     match am.insert(db).await {
@@ -785,10 +865,15 @@ async fn send_fax(
         )
             .into_response();
     };
-    let dest = payload
-        .get("destination")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+    let dest = ["destination", "fax_number", "fax_destination_number"]
+        .iter()
+        .find_map(|key| {
+            payload
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("");
     if dest.is_empty() {
         tracing::warn!("fax submit rejected: destination required");
@@ -952,21 +1037,30 @@ async fn insert_queue_job(
 
 async fn list_queue(
     Extension(claims): Extension<pbx_core::auth::Claims>,
-    axum::extract::Query(pq): axum::extract::Query<crate::PageQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "fax_queue_view") {
         return (s, j).into_response();
     }
-    let (per_page, _) = pq.normalized();
-    let page = pq.page.max(1);
+    let lq = crate::list_query::ListQuery::from_params(&params);
+    let page = lq.page;
+    let per_page = lq.per_page;
+    let raw_query = raw_query.as_deref();
     let db = crate::routing_db::conn().await;
     let domain = crate::routing_db::domain(&claims);
-    let show_all = crate::tenant::wants_all(&claims, pq.show.as_deref(), "fax_queue_all");
+    let show_all = lq.wants_all(&claims, "fax_queue_all");
     let txn = match crate::routing_db::tenant_txn(db, &claims).await {
         Ok(t) => t,
         Err(_) => {
             return (
-                crate::paged_headers("/api/v1/fax/queue", page, per_page, 0),
+                crate::list_query::paged_headers_with_query(
+                    "/api/v1/fax_queue",
+                    raw_query,
+                    page,
+                    per_page,
+                    0,
+                ),
                 Json(crate::paged_body(
                     Vec::<serde_json::Value>::new(),
                     0,
@@ -980,19 +1074,89 @@ async fn list_queue(
     if show_all {
         crate::routing_db::set_tenant_all(&txn).await;
     }
+    use fax_queue::Column as FqCol;
     let mut sel = fax_queue::Entity::find();
     if !show_all {
-        sel = sel.filter(fax_queue::Column::DomainId.eq(domain));
+        sel = sel.filter(FqCol::DomainId.eq(domain));
+    }
+    if let Some(needle) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                FqCol::FaxExtension,
+                FqCol::Destination,
+                FqCol::Status,
+                FqCol::Hostname,
+                FqCol::FaxCallerIdName,
+                FqCol::FaxCallerIdNumber,
+                FqCol::FaxRecipient,
+                FqCol::FaxNumber,
+                FqCol::FaxPrefix,
+                FqCol::FaxEmailAddress,
+                FqCol::FaxFile,
+                FqCol::FaxAccountcode,
+                FqCol::FaxCommand,
+                FqCol::FaxResponse,
+            ],
+            needle,
+        ));
+    }
+    use crate::list_query::ci_equals;
+    let mut filter_condition = Condition::all();
+    for (field, value) in &lq.filters {
+        let expr = match field.as_str() {
+            "fax_extension" | "extension" => Some(ci_equals(FqCol::FaxExtension, value)),
+            "destination" => Some(ci_equals(FqCol::Destination, value)),
+            "status" => Some(ci_equals(FqCol::Status, value)),
+            "hostname" => Some(ci_equals(FqCol::Hostname, value)),
+            "fax_recipient" | "recipient" => Some(ci_equals(FqCol::FaxRecipient, value)),
+            "fax_number" | "number" => Some(ci_equals(FqCol::FaxNumber, value)),
+            "fax_email_address" | "email" => Some(ci_equals(FqCol::FaxEmailAddress, value)),
+            "fax_accountcode" | "accountcode" => Some(ci_equals(FqCol::FaxAccountcode, value)),
+            "domain_id" | "domain_uuid" => value
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|v| FqCol::DomainId.eq(v)),
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            filter_condition = filter_condition.add(expr);
+        }
+    }
+    if !lq.filters.is_empty() {
+        sel = sel.filter(filter_condition);
+    }
+    let order = lq.order();
+    let sort_key = lq.sort.as_deref().unwrap_or("fax_date");
+    sel = match sort_key {
+        "status" => sel.order_by(FqCol::Status, order.clone()),
+        "fax_extension" | "extension" => sel.order_by(FqCol::FaxExtension, order.clone()),
+        "destination" => sel.order_by(FqCol::Destination, order.clone()),
+        "fax_date" => sel.order_by(FqCol::FaxDate, order.clone()),
+        "fax_number" => sel.order_by(FqCol::FaxNumber, order.clone()),
+        "fax_recipient" => sel.order_by(FqCol::FaxRecipient, order.clone()),
+        "fax_retry_count" => sel.order_by(FqCol::FaxRetryCount, order.clone()),
+        "hostname" => sel.order_by(FqCol::Hostname, order.clone()),
+        "fax_queue_uuid" => sel.order_by(FqCol::FaxQueueUuid, order.clone()),
+        _ => sel.order_by(FqCol::FaxDate, order.clone()),
+    };
+    if sort_key != "fax_queue_uuid" {
+        sel = sel.order_by(FqCol::FaxQueueUuid, order.clone());
     }
     let paginator = sel.paginate(&txn, per_page);
     let total = paginator.num_items().await.unwrap_or(0);
-    let rows = paginator
-        .fetch_page(page.saturating_sub(1))
-        .await
-        .unwrap_or_default();
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let data: Vec<serde_json::Value> = rows.iter().map(ser_queue).collect();
     (
-        crate::paged_headers("/api/v1/fax_queue", page, per_page, total),
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/fax_queue",
+            raw_query,
+            page,
+            per_page,
+            total,
+        ),
         Json(crate::paged_body(data, total, page, per_page)),
     )
         .into_response()

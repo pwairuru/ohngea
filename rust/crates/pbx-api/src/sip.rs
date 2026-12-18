@@ -58,6 +58,20 @@ async fn profile_name_of<C: sea_orm::ConnectionTrait>(db: &C, puid: &uuid::Uuid)
         .map(|p| p.name)
 }
 
+/// Parent-scoped profile lookup: a profile is only visible to (and only has
+/// children creatable by) the tenant that owns its `domain_id`.
+async fn profile_for_tenant<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    profile_id: &uuid::Uuid,
+    domain_id: uuid::Uuid,
+) -> Option<pbx_db::entities::sip_profiles::Model> {
+    pbx_db::entities::sip_profiles::Entity::find_by_id(*profile_id)
+        .filter(pbx_db::entities::sip_profiles::Column::DomainId.eq(domain_id))
+        .one(db)
+        .await
+        .unwrap_or(None)
+}
+
 #[tracing::instrument(skip(payload))]
 async fn create_profile(
     AxExtension(claims): AxExtension<pbx_core::auth::Claims>,
@@ -426,8 +440,18 @@ async fn list_profile_domains(
     let Ok(puid) = pid.parse::<uuid::Uuid>() else {
         return Json(serde_json::json!({"data": [], "total": 0})).into_response();
     };
+    let domain_id = crate::routing_db::domain(&claims);
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "profile not found"})),
+        )
+            .into_response();
+    }
     let rows = pbx_db::entities::sip_profile_domains::Entity::find()
         .filter(pbx_db::entities::sip_profile_domains::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_domains::Column::DomainId.eq(domain_id))
         .all(&txn)
         .await
         .unwrap_or_default();
@@ -467,6 +491,21 @@ async fn create_profile_domain(
         )
             .into_response();
     };
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile domain parent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "profile not found"})),
+        )
+            .into_response();
+    }
+    // Resolve the human domain name from the tenant row: a placeholder
+    // here would map the Sofia profile at the wrong domain.
+    let tenant_name = pbx_db::entities::domains::Entity::find_by_id(domain_id)
+        .one(&txn)
+        .await
+        .unwrap_or(None)
+        .map(|d| d.domain_name);
     let now = crate::routing_db::now();
     let id = uuid::Uuid::now_v7();
     let am = pbx_db::entities::sip_profile_domains::ActiveModel {
@@ -476,8 +515,9 @@ async fn create_profile_domain(
         domain_name: Set(payload
             .get("domain_name")
             .and_then(|v| v.as_str())
-            .unwrap_or("example.com")
-            .to_owned()),
+            .map(str::to_owned)
+            .or(tenant_name)
+            .unwrap_or_else(|| "example.com".to_owned())),
         domain_alias: Set(payload
             .get("domain_alias")
             .and_then(|v| v.as_str())
@@ -536,9 +576,19 @@ async fn patch_profile_domain(
         )
             .into_response();
     };
+    let domain_id = crate::routing_db::domain(&claims);
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile domain parent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     let row = pbx_db::entities::sip_profile_domains::Entity::find()
         .filter(pbx_db::entities::sip_profile_domains::Column::SipProfileDomainUuid.eq(duid))
         .filter(pbx_db::entities::sip_profile_domains::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_domains::Column::DomainId.eq(domain_id))
         .one(&txn)
         .await
         .unwrap_or(None);
@@ -600,9 +650,19 @@ async fn delete_profile_domain(
         )
             .into_response();
     };
+    let domain_id = crate::routing_db::domain(&claims);
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile domain parent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     let res = pbx_db::entities::sip_profile_domains::Entity::delete_many()
         .filter(pbx_db::entities::sip_profile_domains::Column::SipProfileDomainUuid.eq(duid))
         .filter(pbx_db::entities::sip_profile_domains::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_domains::Column::DomainId.eq(domain_id))
         .exec(&txn)
         .await;
     match res {
@@ -649,8 +709,18 @@ async fn list_profile_settings(
     let Ok(puid) = pid.parse::<uuid::Uuid>() else {
         return Json(serde_json::json!({"data": [], "total": 0})).into_response();
     };
+    let domain_id = crate::routing_db::domain(&claims);
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "profile not found"})),
+        )
+            .into_response();
+    }
     let rows = pbx_db::entities::sip_profile_settings::Entity::find()
         .filter(pbx_db::entities::sip_profile_settings::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_settings::Column::DomainId.eq(domain_id))
         .all(&txn)
         .await
         .unwrap_or_default();
@@ -690,6 +760,14 @@ async fn create_profile_setting(
         )
             .into_response();
     };
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile setting parent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "profile not found"})),
+        )
+            .into_response();
+    }
     let now = crate::routing_db::now();
     let id = uuid::Uuid::now_v7();
     let am = pbx_db::entities::sip_profile_settings::ActiveModel {
@@ -760,9 +838,19 @@ async fn patch_profile_setting(
         )
             .into_response();
     };
+    let domain_id = crate::routing_db::domain(&claims);
+    if profile_for_tenant(&txn, &puid, domain_id).await.is_none() {
+        tracing::warn!("profile setting parent not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
+    }
     let row = pbx_db::entities::sip_profile_settings::Entity::find()
         .filter(pbx_db::entities::sip_profile_settings::Column::SipProfileSettingUuid.eq(suid))
         .filter(pbx_db::entities::sip_profile_settings::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_settings::Column::DomainId.eq(domain_id))
         .one(&txn)
         .await
         .unwrap_or(None);
@@ -814,11 +902,7 @@ async fn delete_profile_setting(
         )
             .into_response();
     };
-    let profile = pbx_db::entities::sip_profiles::Entity::find_by_id(puid)
-        .filter(pbx_db::entities::sip_profiles::Column::DomainId.eq(domain))
-        .one(db)
-        .await
-        .unwrap_or(None);
+    let profile = profile_for_tenant(db, &puid, domain).await;
     if profile.is_none() {
         tracing::warn!("profile setting not found");
         return (
@@ -829,6 +913,7 @@ async fn delete_profile_setting(
     }
     let row = pbx_db::entities::sip_profile_settings::Entity::find_by_id(suid)
         .filter(pbx_db::entities::sip_profile_settings::Column::SipProfileUuid.eq(puid))
+        .filter(pbx_db::entities::sip_profile_settings::Column::DomainId.eq(domain))
         .one(db)
         .await
         .unwrap_or(None);

@@ -125,9 +125,15 @@ curl http://localhost:8000/api/v1/xml_cdr -H "Authorization: Bearer $TOKEN" # le
 
 ## CDR + Analytics
 ```bash
-# FS posts via mod_xml_cdr
-curl -X POST http://localhost:8000/api/v1/cdr/import -H "Idempotency-Key: uuid" -H "Content-Type: application/xml" --data-binary @cdr.xml -i # 201 Location
-curl "http://localhost:8000/api/v1/cdr?page=1&per_page=20&filter[extension]=1000" -H "Authorization: Bearer $TOKEN" -i
+# FS posts via mod_xml_cdr (form-encoded cdr=<xml>, raw XML, or JSON; malformed XML is stored with malformed=true)
+curl -X POST http://localhost:8000/api/v1/cdr/import -H "Content-Type: application/xml" --data-binary @cdr.xml -i
+# Filtered list: search q, extension / filter[extension], direction, status, leg, hangup_cause,
+# caller_id_name/number, caller_destination, destination_number, context, accountcode,
+# read_codec/write_codec, network_addr, recording=true|false, start/answer/end_stamp_begin/end,
+# start_epoch/stop_epoch, duration_min/max, wait_min/max, tta_min/max, sort/order, show=all
+curl "http://localhost:8000/api/v1/cdr?page=1&per_page=20&filter[extension]=1000&direction=inbound&start_stamp_begin=2026-01-01&sort=start_stamp&order=desc" -H "Authorization: Bearer $TOKEN" -i
+# Same filters apply to the PHP-parity CSV export (38 columns, attachment filename cdr_<domain>_<time>.csv)
+curl "http://localhost:8000/api/v1/cdr/export?direction=outbound" -H "Authorization: Bearer $TOKEN" -o cdr.csv -D -
 curl "http://localhost:8000/api/v1/xml_cdr?page=1&per_page=20" -H "Authorization: Bearer $TOKEN" -i # alias
 curl http://localhost:8000/api/v1/analytics/summary -H "Authorization: Bearer $TOKEN"
 ```
@@ -153,8 +159,10 @@ curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/free
 curl -u "$FS_XML_USER:$FS_XML_PASSWORD" "http://localhost:8000/api/internal/freeswitch/xml?section=dialplan&key_value=tenant.example.com"
 ```
 
-## Pagination, Idempotency, HATEOAS
-- `?page=1&per_page=20` capped 100, `sort`, `order`, `filter[field]`, `q` search — all filtered by RLS `domain_id`.
-- Response headers `X-Total-Count`, `Link: <url>; rel="next", <url>; rel="prev"` — `Access-Control-Expose-Headers`.
-- `POST` with `Idempotency-Key` dedup via Redis 24h.
-- Body `_links: {self, collection}` light HATEOAS.
+## Pagination, Filtering, Security Notes
+- `?page=1&per_page=20` capped 100, `q` (alias `search`), `sort` (alias `order_by`), `order=asc|desc`, `filter[field]` and `show=all` (requires resource `_all` permission) — all tenant-filtered by RLS `domain_id`. `Link` headers preserve active query filters.
+- Response headers `X-Total-Count`, `Link: <url>; rel="next"` — `Access-Control-Expose-Headers`.
+- Auth: access and refresh tokens use distinct audiences; refresh tokens only work at `/auth/refresh`; logout/password reset revoke refresh families. MFA challenge tokens never pass tenant guards.
+- Internal FreeSWITCH XML (`/api/internal/freeswitch/xml`) accepts Basic FS credentials or a platform-admin bearer token; tenant bearer tokens are forbidden. Directory/dialplan/configuration responses are tenant-scoped; `configuration:translate.conf` and `section=languages` render number translations and phrase macros.
+- Media playback: `GET /api/v1/recordings/{id}/playback` (and `/download`), `GET /api/v1/voicemails/{id}/messages/{mid}/playback` (and `/download`), `GET /api/v1/voicemail_greetings/{id}/playback` (and `/download`) stream `audio/*` with HTTP Range support when bytes are available; `PATCH .../messages/{mid}` persists read/unread state (`message_status`, `read_epoch`).
+- `GET /api/v1/users/password-config` returns the effective user password policy (`min_length`, `require_number/upper/lower/special`, defaults 12/true/true/true/false).

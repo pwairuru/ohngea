@@ -106,8 +106,20 @@ async fn widget_group_assign_roundtrip() {
         .to_owned();
     let base = format!("/api/v1/dashboards/{did}/widgets/{wid}/groups");
 
-    // assign
-    let gid = uuid::Uuid::now_v7().to_string();
+    // assign (group must exist in the caller's tenant)
+    let (s, g) = req(
+        "POST",
+        "/api/v1/groups",
+        Some(&admin),
+        serde_json::json!({"name": format!("wgteam{}", &uuid::Uuid::now_v7().simple().to_string()[..8])}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create group: {g}");
+    let gid = g
+        .get("group_uuid")
+        .and_then(|i| i.as_str())
+        .expect("group_uuid")
+        .to_owned();
     let (s, v) = req(
         "POST",
         &base,

@@ -2,6 +2,11 @@
 name = "pbx-api"
 version = "0.1.0"
 edition = "2021"
+autobins = false
+
+[[bin]]
+name = "ongeapbx-api"
+path = "src/main.rs"
 
 [lib]
 name = "pbx_api"
@@ -21,7 +26,6 @@ tracing-opentelemetry = { version = "0.34", optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 toml = "0.8"
-tower = "0.5"
 sea-orm = { version = "2.0.4", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-uuid", "with-json"] }
 sea-orm-migration = { version = "2.0.4", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls"] }
 minijinja = "2"

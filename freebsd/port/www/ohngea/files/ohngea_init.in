@@ -51,10 +51,14 @@ ohngea_init_start() {
     if [ ! -f "${ohngea_env_file}" ]; then
         echo "Creating ${ohngea_env_file}..."
         mkdir -p "$(dirname "${ohngea_env_file}")"
-        cp %%ETCDIR%%/ohngea.env.sample "${ohngea_env_file}"
-        chmod 640 "${ohngea_env_file}"
-        chown ohngea:ohngea "${ohngea_env_file}"
+        install -o root -g ohngea -m 640 %%ETCDIR%%/ohngea.env.sample "${ohngea_env_file}"
     fi
+    # Root-owned 0640 root:ohngea: the root rc script (ohngea.in) sources
+    # this file, so the service user must not be able to modify it (shell
+    # injection into root's rc path). Group ohngea keeps read access for the
+    # API/helpers. Harden pre-existing files too, not just fresh ones.
+    chown root:ohngea "${ohngea_env_file}"
+    chmod 640 "${ohngea_env_file}"
     # Replace KEY=<placeholder> with a fresh secret (first match wins).
     # FreeBSD sed -i '' (with a GNU fallback).
     rotate_placeholder() {
@@ -123,6 +127,11 @@ ohngea_init_start() {
             esac
         fi
     fi
+
+    # Re-assert root ownership/mode after the sed -i rewrites above (sed -i
+    # replaces the inode on some implementations and may reset permissions).
+    chown root:ohngea "${ohngea_env_file}"
+    chmod 640 "${ohngea_env_file}"
 
     # 2) postgres: initdb only when datadir missing, then start + wait.
     if [ ! -d /var/db/postgres/data18/base ]; then
@@ -248,12 +257,16 @@ ohngea_init_start() {
             -out /usr/local/etc/freeswitch/tls/wss.pem \
             -days 8250 -nodes -subj "/CN=freeswitch.local" 2>&1 | tail -5 || \
             echo "ohngea_init: WARNING: openssl self-signed cert failed, internal TLS profile may not start" >&2
-        chown freeswitch:freeswitch /usr/local/etc/freeswitch/tls/*.pem 2>/dev/null || true
     fi
+    # Private keys/certs: FreeSWITCH user owns them, no group/other read bits.
+    chown freeswitch:freeswitch /usr/local/etc/freeswitch/tls/*.pem 2>/dev/null || true
+    chmod 600 /usr/local/etc/freeswitch/tls/*.pem 2>/dev/null || true
     if [ -f %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample ]; then
         if [ ! -f /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml ]; then
             mkdir -p /usr/local/etc/freeswitch/autoload_configs
             cp %%ETCDIR%%/freeswitch/xml_cdr.conf.xml.sample /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml
+            chown freeswitch:freeswitch /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml 2>/dev/null || true
+            chmod 600 /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml 2>/dev/null || true
             echo "Installed freeswitch xml_cdr.conf.xml"
         fi
     fi
@@ -271,6 +284,9 @@ ohngea_init_start() {
         else
             echo "ohngea_init: WARNING: FS_XML_USER/FS_XML_PASSWORD unset in ${ohngea_env_file}, xml_cdr url left as-is" >&2
         fi
+        # Contains the XML credentials in its URL userinfo — owner-only.
+        chown freeswitch:freeswitch /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml 2>/dev/null || true
+        chmod 600 /usr/local/etc/freeswitch/autoload_configs/xml_cdr.conf.xml 2>/dev/null || true
     fi
     # event_socket localhost pin (see comment above): replace the bind
     # only when it is not already 127.0.0.1, so admin edits are kept.

@@ -73,10 +73,22 @@ pub(crate) fn fanout_action_inline(application: &str, data: &str) -> FanoutActio
 }
 
 pub(crate) fn fanout_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub(crate) fn parse_dialplan_id(s: Option<&str>) -> Option<uuid::Uuid> {
@@ -85,6 +97,83 @@ pub(crate) fn parse_dialplan_id(s: Option<&str>) -> Option<uuid::Uuid> {
 
 pub(crate) fn new_dialplan_id() -> uuid::Uuid {
     uuid::Uuid::now_v7()
+}
+
+/// Validate a caller-supplied `dialplan_uuid`: absent/empty means "mint a
+/// new one"; invalid UUID is 422; an existing row owned by another tenant is
+/// rejected (403) so callers can never overwrite foreign dialplan/details.
+pub(crate) async fn resolve_supplied_dialplan(
+    db: &sea_orm::DatabaseConnection,
+    domain: Option<uuid::Uuid>,
+    supplied: Option<&str>,
+) -> Result<Option<uuid::Uuid>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(id) = parse_dialplan_id(Some(raw)) else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": "dialplan_uuid must be a UUID"})),
+        ));
+    };
+    let existing = pbx_db::entities::dialplans::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"detail": format!("dialplan lookup failed: {e}")})),
+            )
+        })?;
+    if let Some(row) = existing {
+        if row.domain_id != domain {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"detail": "dialplan_uuid not found for tenant"})),
+            ));
+        }
+    }
+    Ok(Some(id))
+}
+
+/// True when `id` is free or belongs to `domain` (NULL-domain globals only
+/// match a NULL-domain caller; tenant callers never touch other tenants).
+pub(crate) async fn dialplan_scope_ok(
+    db: &sea_orm::DatabaseConnection,
+    id: uuid::Uuid,
+    domain: Option<uuid::Uuid>,
+) -> bool {
+    match pbx_db::entities::dialplans::Entity::find_by_id(id)
+        .one(db)
+        .await
+    {
+        Ok(Some(row)) => row.domain_id == domain,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Move a linked dialplan row when its owning app row is legitimately
+/// re-homed (only when the dialplan currently sits in the old domain).
+pub(crate) async fn move_dialplan_domain(
+    db: &sea_orm::DatabaseConnection,
+    id: uuid::Uuid,
+    from: Option<uuid::Uuid>,
+    to: Option<uuid::Uuid>,
+) {
+    if from == to {
+        return;
+    }
+    if let Ok(Some(row)) = pbx_db::entities::dialplans::Entity::find_by_id(id)
+        .one(db)
+        .await
+    {
+        if row.domain_id == from {
+            let mut am: pbx_db::entities::dialplans::ActiveModel = row.into();
+            am.domain_id = Set(to);
+            let _ = am.update(db).await;
+        }
+    }
 }
 
 /// Tenant domain display name for `conference ext@domain@…` /
@@ -126,10 +215,14 @@ pub(crate) async fn sync_app_dialplan(
         .await
         .map_err(|e| format!("dialplan lookup failed: {e}"))?;
     if let Some(row) = existing {
+        if row.domain_id != domain {
+            return Err("dialplan_uuid not found for tenant".to_owned());
+        }
         let mut am: pbx_db::entities::dialplans::ActiveModel = row.into();
         am.name = Set(spec.name.clone());
         am.context = Set(ctx);
         am.enabled = Set(spec.enabled);
+        am.domain_id = Set(domain);
         am.description = Set(spec.description.clone());
         am.dialplan_continue = Set(false);
         am.dialplan_order = Set(Some(spec.order));
@@ -216,23 +309,25 @@ pub(crate) async fn sync_app_dialplan(
 }
 
 /// Delete the linked `dialplans` row + its details (PHP delete parity).
+/// Ownership is verified on the dialplan row before any detail/row delete.
 pub(crate) async fn delete_app_dialplan(
     db: &sea_orm::DatabaseConnection,
-    domain: uuid::Uuid,
+    domain: Option<uuid::Uuid>,
     id: uuid::Uuid,
 ) {
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
-    let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
-        .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(id))
-        .exec(db)
-        .await;
     if let Ok(Some(row)) = pbx_db::entities::dialplans::Entity::find_by_id(id)
-        .filter(pbx_db::entities::dialplans::Column::DomainId.eq(domain))
         .one(db)
         .await
     {
-        let am: pbx_db::entities::dialplans::ActiveModel = row.into();
-        let _ = am.delete(db).await;
+        if row.domain_id == domain {
+            let _ = pbx_db::entities::dialplan_details::Entity::delete_many()
+                .filter(pbx_db::entities::dialplan_details::Column::DialplanUuid.eq(id))
+                .exec(db)
+                .await;
+            let am: pbx_db::entities::dialplans::ActiveModel = row.into();
+            let _ = am.delete(db).await;
+        }
     }
     crate::fs_xml::invalidate_cache();
     crate::fs_xml::propagate_esl(&["reloadxml"]);
@@ -409,8 +504,13 @@ async fn create_rg(
     let id = crate::routing_db::new_uuid();
     let now = crate::routing_db::now();
     // PHP mints the dialplan row alongside the group (`dialplan_uuid`
-    // passthrough when the client supplies one).
-    let dp_id = parse_dialplan_id(payload.dialplan_uuid.as_deref()).unwrap_or_else(new_dialplan_id);
+    // passthrough when the client supplies an owned one).
+    let dp_id =
+        match resolve_supplied_dialplan(db, Some(domain), payload.dialplan_uuid.as_deref()).await {
+            Ok(Some(id)) => id,
+            Ok(None) => new_dialplan_id(),
+            Err(e) => return e.into_response(),
+        };
     let am = ring_groups::ActiveModel {
         ring_group_uuid: Set(id.clone()),
         domain_id: Set(domain),
@@ -746,7 +846,13 @@ async fn patch_rg(
     set_str!(missed_call_app);
     set_str!(missed_call_data);
     set_str!(context);
-    set_str!(dialplan_uuid);
+    if let Some(raw) = payload.get("dialplan_uuid").and_then(|v| v.as_str()) {
+        match resolve_supplied_dialplan(db, Some(domain), Some(raw)).await {
+            Ok(Some(id)) => am.dialplan_uuid = Set(Some(id.to_string())),
+            Ok(None) => am.dialplan_uuid = Set(None),
+            Err(e) => return e.into_response(),
+        }
+    }
     set_str!(forward_toll_allow);
     set_str!(wait_announcement);
     set_int!(wait_interval);
@@ -839,7 +945,7 @@ async fn delete_rg(
     match am.delete(db).await {
         Ok(_) => {
             if let Some(dp) = dp_link {
-                delete_app_dialplan(db, domain, dp).await;
+                delete_app_dialplan(db, Some(domain), dp).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -858,10 +964,18 @@ async fn delete_rg(
 pub fn build_ring_group_dialplan_xml(name: &str, members: &[String]) -> String {
     let dial = members
         .iter()
-        .map(|d| format!("<action application=\"bridge\" data=\"user/{d}\"/>"))
+        .map(|d| {
+            format!(
+                "<action application=\"bridge\" data=\"user/{}\"/>",
+                fanout_escape(d)
+            )
+        })
         .collect::<Vec<_>>()
         .join("");
-    format!("<extension name=\"{name}\"><condition>{dial}</condition></extension>")
+    format!(
+        "<extension name=\"{}\"><condition>{dial}</condition></extension>",
+        fanout_escape(name)
+    )
 }
 
 pub fn ring_groups_router() -> Router {
@@ -878,11 +992,23 @@ pub fn ring_groups_router() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::build_ring_group_dialplan_xml;
+    use super::{build_ring_group_dialplan_xml, fanout_escape};
 
     #[test]
     fn ring_group_xml_bridges_each_member() {
         let xml = build_ring_group_dialplan_xml("sales", &["1001".to_owned(), "1002".to_owned()]);
         assert!(xml.contains("sales") && xml.contains("user/1001") && xml.contains("user/1002"));
+    }
+
+    #[test]
+    fn fanout_escape_escapes_attrs_and_controls() {
+        let escaped = fanout_escape("a&b<c>\"d\"'e'\n\r\t\u{0007}");
+        assert_eq!(
+            escaped,
+            "a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;&#10;&#13;&#9;"
+        );
+        let xml = build_ring_group_dialplan_xml("a\"<b>", &["1001\"/><evil".to_owned()]);
+        assert!(!xml.contains("<evil"));
+        assert!(xml.contains("&quot;"));
     }
 }

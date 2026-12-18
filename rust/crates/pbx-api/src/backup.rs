@@ -222,8 +222,28 @@ fn config_dir() -> std::path::PathBuf {
     }
 }
 
-fn domain_prefix(domain: &uuid::Uuid) -> String {
-    domain.to_string()
+/// Exact filename ownership check: backup names are
+/// `{kind}-{domain_uuid}-{ts}.{ext}`, so the delimiter-bounded UUID must
+/// appear (never a substring match).
+fn backup_belongs_to_domain(name: &str, domain: &uuid::Uuid) -> bool {
+    name.contains(&format!("-{domain}-"))
+}
+
+/// Backups dump the whole shared database/config tree, so only global
+/// superadmins may reach any backup route (`*` also satisfies this through
+/// `has_permission`).
+fn deny_unless_superadmin(
+    claims: &pbx_core::auth::Claims,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    if crate::tenant::has_permission(claims, "superadmin") {
+        None
+    } else {
+        tracing::warn!("backup operation denied: superadmin required");
+        Some((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"detail": "Missing permission: superadmin"})),
+        ))
+    }
 }
 
 pub fn backup_manifest_json(
@@ -271,13 +291,16 @@ async fn list_backups(Extension(claims): Extension<pbx_core::auth::Claims>) -> i
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_view") {
         return (s, j).into_response();
     }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
+        return (s, j).into_response();
+    }
     let domain = crate::routing_db::domain(&claims);
     let dir = backup_dir();
     let mut items: Vec<serde_json::Value> = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
         while let Ok(Some(e)) = rd.next_entry().await {
             if let Some(n) = e.file_name().to_str().map(str::to_owned) {
-                if n.contains(&domain_prefix(&domain)) {
+                if backup_belongs_to_domain(&n, &domain) {
                     let meta = e.metadata().await.ok();
                     let size = meta.map(|m| m.len()).unwrap_or(0);
                     let kind = if n.ends_with(".tar.gz") {
@@ -299,6 +322,9 @@ async fn create_db_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_add") {
+        return (s, j).into_response();
+    }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
         return (s, j).into_response();
     }
     let domain = crate::routing_db::domain(&claims);
@@ -394,6 +420,9 @@ async fn create_config_backup(
     Extension(claims): Extension<pbx_core::auth::Claims>,
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_add") {
+        return (s, j).into_response();
+    }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
         return (s, j).into_response();
     }
     let domain = crate::routing_db::domain(&claims);
@@ -744,6 +773,9 @@ async fn restore_backup(
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_add") {
         return (s, j).into_response();
     }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
+        return (s, j).into_response();
+    }
     let domain = crate::routing_db::domain(&claims);
     let Some(safe) = sanitize_backup_name(&payload.name) else {
         return (
@@ -752,7 +784,7 @@ async fn restore_backup(
         )
             .into_response();
     };
-    if !safe.contains(&domain.to_string()) {
+    if !backup_belongs_to_domain(&safe, &domain) {
         tracing::warn!("backup not found");
         return (
             StatusCode::NOT_FOUND,
@@ -947,6 +979,9 @@ async fn download_backup(
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_view") {
         return (s, j).into_response();
     }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
+        return (s, j).into_response();
+    }
     let domain = crate::routing_db::domain(&claims);
     // Unknown names, cross-tenant names and missing files are all 404
     // (no tenant-oracle beyond what `sanitize` already enforces).
@@ -957,7 +992,7 @@ async fn download_backup(
         )
             .into_response();
     };
-    if !safe.contains(&domain.to_string()) {
+    if !backup_belongs_to_domain(&safe, &domain) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"detail": "not found"})),
@@ -1011,6 +1046,9 @@ async fn delete_backup(
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "backup_delete") {
         return (s, j).into_response();
     }
+    if let Some((s, j)) = deny_unless_superadmin(&claims) {
+        return (s, j).into_response();
+    }
     let domain = crate::routing_db::domain(&claims);
     let Some(safe) = sanitize_backup_name(&name) else {
         return (
@@ -1019,7 +1057,7 @@ async fn delete_backup(
         )
             .into_response();
     };
-    if !safe.contains(&domain.to_string()) {
+    if !backup_belongs_to_domain(&safe, &domain) {
         tracing::warn!("backup not found");
         return (
             StatusCode::NOT_FOUND,

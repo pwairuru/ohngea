@@ -137,6 +137,16 @@ async fn bootstrap(Json(payload): Json<Bootstrap>) -> impl IntoResponse {
         pbx_db::seeds::seed_bootstrap_permissions(db).await?;
         let superadmin = pbx_db::seeds::seed_bootstrap_groups(db).await?;
         pbx_db::seeds::seed_bootstrap_group_permissions(db, superadmin).await?;
+        // Per-tenant telephony seed (vars, domain_settings, dialplans with
+        // bridges rewritten to this domain, sip_profiles): without it the
+        // new tenant has no dialplan rows and every call ends
+        // NO_ROUTE_DESTINATION. Idempotent per-domain guards make reseeds
+        // safe. This is what makes a fresh server route out of the box.
+        pbx_db::seeds::seed_on_boot(db, id, &name).await?;
+        // The Sofia profile hunts the single `default` dialplan context, so
+        // repoint the seeded default-domain bridges at this tenant (helper
+        // is idempotent; later tenants clone rows via the dialplans UI).
+        pbx_db::seeds::repoint_default_bridges(db, &name).await?;
         let username = payload
             .admin_username
             .clone()
@@ -346,6 +356,18 @@ async fn patch_domain(
 ) -> impl IntoResponse {
     if let Some((s, j)) = crate::tenant::deny_if_missing(&claims, "domain_edit") {
         return (s, j).into_response();
+    }
+    // Isolation: a scoped caller may only edit its own domain (other
+    // tenants are hidden as 404); `domain_all` / superadmin may edit any.
+    if id != crate::routing_db::domain(&claims)
+        && !crate::tenant::has_permission(&claims, "domain_all")
+    {
+        tracing::warn!("domain not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": "not found"})),
+        )
+            .into_response();
     }
     let db = crate::routing_db::conn().await;
     let row = domains::Entity::find_by_id(id)

@@ -2,7 +2,9 @@
 //! Each endpoint is tenant-scoped (domain_id) and follows the admin.rs pattern.
 
 use axum::{http::StatusCode, response::IntoResponse, Extension, Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
 use serde_json::Value;
 
 use pbx_core::auth::Claims;
@@ -13,11 +15,6 @@ fn deny(claims: &Claims, perm: &str) -> Option<(StatusCode, Json<Value>)> {
 }
 
 // We implement each table explicitly for clarity and SeaORM type safety.
-
-#[allow(dead_code)]
-async fn now_db() -> sea_orm::DatabaseConnection {
-    crate::routing_db::conn().await.clone()
-}
 
 // ---------- conference_room_users ----------
 async fn list_cru(Extension(c): Extension<Claims>) -> impl IntoResponse {
@@ -550,23 +547,6 @@ async fn delete_mod(
     }
 }
 
-// ---------- database_transactions ----------
-#[allow(dead_code)]
-async fn list_dt(Extension(c): Extension<Claims>) -> impl IntoResponse {
-    if let Some((s, j)) = deny(&c, "database_transaction_view") {
-        return (s, j).into_response();
-    }
-    let db = crate::routing_db::conn().await;
-    let d = crate::routing_db::domain(&c);
-    let rows = database_transactions::Entity::find()
-        .filter(database_transactions::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    let data: Vec<Value> = rows.iter().map(|r| serde_json::json!({"database_transaction_uuid": r.database_transaction_uuid, "app_name": r.app_name, "app_uuid": r.app_uuid, "transaction_code": r.transaction_code, "transaction_address": r.transaction_address, "transaction_type": r.transaction_type, "transaction_date": r.transaction_date, "transaction_old": r.transaction_old, "transaction_new": r.transaction_new, "transaction_result": r.transaction_result, "user_uuid": r.user_uuid})).collect();
-    Json(serde_json::json!({"data": data, "total": data.len()})).into_response()
-}
-
 // ---------- email_queue_attachments ----------
 async fn list_eqa(Extension(c): Extension<Claims>) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "email_queue_view") {
@@ -584,70 +564,311 @@ async fn list_eqa(Extension(c): Extension<Claims>) -> impl IntoResponse {
 }
 
 // ---------- xml_cdr family (read-mostly) ----------
-async fn list_xe(Extension(c): Extension<Claims>) -> impl IntoResponse {
+async fn list_xe(
+    Extension(c): Extension<Claims>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "cdr_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
     let db = crate::routing_db::conn().await;
     let d = crate::routing_db::domain(&c);
-    let rows = xml_cdr_extensions::Entity::find()
-        .filter(xml_cdr_extensions::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    Json(serde_json::json!({"data": rows.len(), "total": rows.len()})).into_response()
+    use xml_cdr_extensions::Column as Col;
+    let mut sel = xml_cdr_extensions::Entity::find().filter(Col::DomainId.eq(d));
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                Col::ExtensionUuid,
+                Col::XmlCdrUuid,
+                Col::XmlCdrExtensionUuid,
+            ],
+            q,
+        ));
+    }
+    if let Some(v) = lq.filter("extension_uuid") {
+        sel = sel.filter(crate::list_query::ci_equals(Col::ExtensionUuid, v));
+    }
+    let order = lq.order();
+    sel = match lq.sort.as_deref().unwrap_or("created_at") {
+        "start_stamp" => sel.order_by(Col::StartStamp, order.clone()),
+        "end_stamp" => sel.order_by(Col::EndStamp, order.clone()),
+        "duration" => sel.order_by(Col::Duration, order.clone()),
+        "updated_at" => sel.order_by(Col::UpdatedAt, order.clone()),
+        "xml_cdr_extension_uuid" => sel.order_by(Col::XmlCdrExtensionUuid, order.clone()),
+        _ => sel.order_by(Col::CreatedAt, order.clone()),
+    }
+    .order_by(Col::XmlCdrExtensionUuid, order);
+    let paginator = sel.paginate(db, lq.per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "xml_cdr_extension_uuid": r.xml_cdr_extension_uuid,
+                "domain_id": r.domain_id,
+                "xml_cdr_uuid": r.xml_cdr_uuid,
+                "extension_uuid": r.extension_uuid,
+                "start_stamp": r.start_stamp,
+                "end_stamp": r.end_stamp,
+                "duration": r.duration,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            })
+        })
+        .collect();
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/xml_cdr_extensions",
+            raw_query.as_deref(),
+            lq.page,
+            lq.per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, lq.page, lq.per_page)),
+    )
+        .into_response()
 }
-async fn list_xj(Extension(c): Extension<Claims>) -> impl IntoResponse {
+async fn list_xj(
+    Extension(c): Extension<Claims>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "cdr_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
     let db = crate::routing_db::conn().await;
     let d = crate::routing_db::domain(&c);
-    let rows = xml_cdr_json::Entity::find()
-        .filter(xml_cdr_json::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    Json(serde_json::json!({"data": rows.len(), "total": rows.len()})).into_response()
+    use xml_cdr_json::Column as Col;
+    let mut sel = xml_cdr_json::Entity::find().filter(Col::DomainId.eq(d));
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[Col::XmlCdrUuid, Col::Json, Col::XmlCdrJsonUuid],
+            q,
+        ));
+    }
+    let order = lq.order();
+    sel = match lq.sort.as_deref().unwrap_or("created_at") {
+        "start_stamp" => sel.order_by(Col::StartStamp, order.clone()),
+        "updated_at" => sel.order_by(Col::UpdatedAt, order.clone()),
+        "xml_cdr_json_uuid" => sel.order_by(Col::XmlCdrJsonUuid, order.clone()),
+        _ => sel.order_by(Col::CreatedAt, order.clone()),
+    }
+    .order_by(Col::XmlCdrJsonUuid, order);
+    let paginator = sel.paginate(db, lq.per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "xml_cdr_json_uuid": r.xml_cdr_json_uuid,
+                "xml_cdr_uuid": r.xml_cdr_uuid,
+                "domain_id": r.domain_id,
+                "start_stamp": r.start_stamp,
+                "json": r.json,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            })
+        })
+        .collect();
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/xml_cdr_json",
+            raw_query.as_deref(),
+            lq.page,
+            lq.per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, lq.page, lq.per_page)),
+    )
+        .into_response()
 }
-async fn list_xf(Extension(c): Extension<Claims>) -> impl IntoResponse {
+async fn list_xf(
+    Extension(c): Extension<Claims>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "cdr_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
     let db = crate::routing_db::conn().await;
     let d = crate::routing_db::domain(&c);
-    let rows = xml_cdr_flow::Entity::find()
-        .filter(xml_cdr_flow::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    Json(serde_json::json!({"data": rows.len(), "total": rows.len()})).into_response()
+    use xml_cdr_flow::Column as Col;
+    let mut sel = xml_cdr_flow::Entity::find().filter(Col::DomainId.eq(d));
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[Col::CallFlow, Col::XmlCdrUuid, Col::XmlCdrFlowUuid],
+            q,
+        ));
+    }
+    let order = lq.order();
+    sel = match lq.sort.as_deref().unwrap_or("created_at") {
+        "call_flow" => sel.order_by(Col::CallFlow, order.clone()),
+        "updated_at" => sel.order_by(Col::UpdatedAt, order.clone()),
+        "xml_cdr_flow_uuid" => sel.order_by(Col::XmlCdrFlowUuid, order.clone()),
+        _ => sel.order_by(Col::CreatedAt, order.clone()),
+    }
+    .order_by(Col::XmlCdrFlowUuid, order);
+    let paginator = sel.paginate(db, lq.per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "xml_cdr_flow_uuid": r.xml_cdr_flow_uuid,
+                "xml_cdr_uuid": r.xml_cdr_uuid,
+                "domain_id": r.domain_id,
+                "call_flow": r.call_flow,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            })
+        })
+        .collect();
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/xml_cdr_flow",
+            raw_query.as_deref(),
+            lq.page,
+            lq.per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, lq.page, lq.per_page)),
+    )
+        .into_response()
 }
-async fn list_xl(Extension(c): Extension<Claims>) -> impl IntoResponse {
+async fn list_xl(
+    Extension(c): Extension<Claims>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "cdr_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
     let db = crate::routing_db::conn().await;
     let d = crate::routing_db::domain(&c);
-    let rows = xml_cdr_logs::Entity::find()
-        .filter(xml_cdr_logs::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    Json(serde_json::json!({"data": rows.len(), "total": rows.len()})).into_response()
+    use xml_cdr_logs::Column as Col;
+    let mut sel = xml_cdr_logs::Entity::find().filter(Col::DomainId.eq(d));
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[Col::XmlCdrUuid, Col::XmlCdrLogUuid],
+            q,
+        ));
+    }
+    let order = lq.order();
+    sel = match lq.sort.as_deref().unwrap_or("created_at") {
+        "updated_at" => sel.order_by(Col::UpdatedAt, order.clone()),
+        "xml_cdr_log_uuid" => sel.order_by(Col::XmlCdrLogUuid, order.clone()),
+        _ => sel.order_by(Col::CreatedAt, order.clone()),
+    }
+    .order_by(Col::XmlCdrLogUuid, order);
+    let paginator = sel.paginate(db, lq.per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "xml_cdr_log_uuid": r.xml_cdr_log_uuid,
+                "xml_cdr_uuid": r.xml_cdr_uuid,
+                "domain_id": r.domain_id,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            })
+        })
+        .collect();
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/xml_cdr_logs",
+            raw_query.as_deref(),
+            lq.page,
+            lq.per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, lq.page, lq.per_page)),
+    )
+        .into_response()
 }
-async fn list_xt(Extension(c): Extension<Claims>) -> impl IntoResponse {
+async fn list_xt(
+    Extension(c): Extension<Claims>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> impl IntoResponse {
     if let Some((s, j)) = deny(&c, "cdr_view") {
         return (s, j).into_response();
     }
+    let lq = crate::list_query::ListQuery::from_params(&params);
     let db = crate::routing_db::conn().await;
     let d = crate::routing_db::domain(&c);
-    let rows = xml_cdr_transcripts::Entity::find()
-        .filter(xml_cdr_transcripts::Column::DomainId.eq(d))
-        .all(db)
-        .await
-        .unwrap_or_default();
-    Json(serde_json::json!({"data": rows.len(), "total": rows.len()})).into_response()
+    use xml_cdr_transcripts::Column as Col;
+    let mut sel = xml_cdr_transcripts::Entity::find().filter(Col::DomainId.eq(d));
+    if let Some(q) = lq.q.as_deref() {
+        sel = sel.filter(crate::list_query::search_condition(
+            &[
+                Col::TranscriptJson,
+                Col::TranscriptSummary,
+                Col::XmlCdrUuid,
+                Col::XmlCdrTranscriptUuid,
+            ],
+            q,
+        ));
+    }
+    let order = lq.order();
+    sel = match lq.sort.as_deref().unwrap_or("created_at") {
+        "updated_at" => sel.order_by(Col::UpdatedAt, order.clone()),
+        "xml_cdr_transcript_uuid" => sel.order_by(Col::XmlCdrTranscriptUuid, order.clone()),
+        _ => sel.order_by(Col::CreatedAt, order.clone()),
+    }
+    .order_by(Col::XmlCdrTranscriptUuid, order);
+    let paginator = sel.paginate(db, lq.per_page);
+    let total = paginator.num_items().await.unwrap_or(0);
+    let rows = match lq.page_index(total) {
+        Some(index) => paginator.fetch_page(index).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "xml_cdr_transcript_uuid": r.xml_cdr_transcript_uuid,
+                "xml_cdr_uuid": r.xml_cdr_uuid,
+                "domain_id": r.domain_id,
+                "transcript_json": r.transcript_json,
+                "transcript_summary": r.transcript_summary,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            })
+        })
+        .collect();
+    (
+        crate::list_query::paged_headers_with_query(
+            "/api/v1/xml_cdr_transcripts",
+            raw_query.as_deref(),
+            lq.page,
+            lq.per_page,
+            total,
+        ),
+        Json(crate::paged_body(data, total, lq.page, lq.per_page)),
+    )
+        .into_response()
 }
 
 pub fn missing_tables_router() -> Router {
